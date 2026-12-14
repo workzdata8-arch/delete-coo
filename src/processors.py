@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -50,6 +50,8 @@ class Task1Result:
     blank_rows_removed: int
     duplicate_rows_removed: int
     final_unique_rows: int
+    portals_root_dir: str
+    input_dir: str
     output_dir: str
     output_files: List[str]
 
@@ -73,7 +75,30 @@ class Task2Result:
     file1_rows: int
     file2_stats: FilterStats
     file3_stats: FilterStats
-    output_dirs: List[str]
+    portals_root_dir: str
+    output_dir: str
+
+
+def ensure_portals_structure(base_dir: Path) -> Tuple[Path, Path, Path]:
+    if base_dir.name.lower() in {"input", "output"} and base_dir.parent.name.lower() == "portals":
+        portals_root = base_dir.parent
+    elif base_dir.name.lower() == "portals":
+        portals_root = base_dir
+    else:
+        portals_root = base_dir / "Portals"
+
+    input_dir = portals_root / "Input"
+    output_dir = portals_root / "Output"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return portals_root, input_dir, output_dir
+
+
+def _resolve_safe_output_path(output_dir: Path, source_file: Path) -> Path:
+    candidate = output_dir / f"{source_file.stem}.xlsx"
+    if candidate.resolve() == source_file.resolve():
+        candidate = output_dir / f"{source_file.stem}_Processed.xlsx"
+    return candidate
 
 
 def _validate_columns(df: pd.DataFrame, required_columns: List[str], context_label: str) -> None:
@@ -140,13 +165,14 @@ def run_task1_pipeline(
     log_fn(f"Final unique rows to export: {final_rows:,}")
     progress_fn(0.65)
 
-    portals_dir = source.parent / "Portals"
-    portals_dir.mkdir(parents=True, exist_ok=True)
-    log_fn(f"Output directory ready: {portals_dir}")
+    portals_root, input_dir, output_dir = ensure_portals_structure(source.parent)
+    log_fn(f"Workspace folders ready: {portals_root}")
+    log_fn(f"  - Input folder:  {input_dir}")
+    log_fn(f"  - Output folder: {output_dir}")
 
     output_paths: List[str] = []
     for idx, filename in enumerate(TASK1_OUTPUT_FILENAMES, start=1):
-        target_file = portals_dir / filename
+        target_file = input_dir / filename
         write_formatted_excel(deduped_df, str(target_file), sheet_name="Portal Input")
         output_paths.append(str(target_file))
         log_fn(f"  [{idx}/3] Exported: {target_file}")
@@ -158,7 +184,9 @@ def run_task1_pipeline(
         blank_rows_removed=blank_removed,
         duplicate_rows_removed=duplicates_removed,
         final_unique_rows=final_rows,
-        output_dir=str(portals_dir),
+        portals_root_dir=str(portals_root),
+        input_dir=str(input_dir),
+        output_dir=str(output_dir),
         output_files=output_paths,
     )
 
@@ -224,6 +252,7 @@ def run_task2_pipeline(
     file3_path: str,
     log_fn: Callable[[str], None],
     progress_fn: Callable[[float], None],
+    base_source_path: Optional[str] = None,
 ) -> Task2Result:
     p1 = Path(file1_path).resolve()
     p2 = Path(file2_path).resolve()
@@ -233,6 +262,14 @@ def run_task2_pipeline(
         raise ExcelProcessingError(
             "Please select three distinct Excel files for File 1, File 2, and File 3."
         )
+
+    if base_source_path and Path(base_source_path).is_file():
+        anchor_dir = Path(base_source_path).resolve().parent
+    else:
+        anchor_dir = p2.parent
+
+    portals_root, _, output_dir = ensure_portals_structure(anchor_dir)
+    log_fn(f"Target Portal Output folder: {output_dir}")
 
     log_fn(f"Validating File 1 (read-only): {p1.name}")
     progress_fn(0.10)
@@ -245,8 +282,7 @@ def run_task2_pipeline(
     log_fn(f"Processing File 2: {p2.name}")
     sheet2_name, df2 = read_first_sheet_as_strings(str(p2))
     _validate_columns(df2, FILE2_REQUIRED_COLUMNS, f"File 2 ('{p2.name}')")
-    out2_dir = p2.parent / "Processed_Outputs"
-    out2_path = out2_dir / f"{p2.stem}.xlsx"
+    out2_path = _resolve_safe_output_path(output_dir, p2)
 
     processed_df2, stats2 = _filter_and_enrich_portal_df(
         df=df2,
@@ -266,8 +302,7 @@ def run_task2_pipeline(
     log_fn(f"Processing File 3: {p3.name}")
     sheet3_name, df3 = read_first_sheet_as_strings(str(p3))
     _validate_columns(df3, FILE3_REQUIRED_COLUMNS, f"File 3 ('{p3.name}')")
-    out3_dir = p3.parent / "Processed_Outputs"
-    out3_path = out3_dir / f"{p3.stem}.xlsx"
+    out3_path = _resolve_safe_output_path(output_dir, p3)
 
     processed_df3, stats3 = _filter_and_enrich_portal_df(
         df=df3,
@@ -284,13 +319,13 @@ def run_task2_pipeline(
     _log_filter_summary(stats3, "countryname", "FacilityType", log_fn)
     progress_fn(1.0)
 
-    unique_dirs = list(dict.fromkeys([str(out2_dir), str(out3_dir)]))
     return Task2Result(
         file1_name=p1.name,
         file1_rows=len(df1),
         file2_stats=stats2,
         file3_stats=stats3,
-        output_dirs=unique_dirs,
+        portals_root_dir=str(portals_root),
+        output_dir=str(output_dir),
     )
 
 
