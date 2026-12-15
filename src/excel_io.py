@@ -220,3 +220,105 @@ def write_formatted_excel(df: pd.DataFrame, output_path: str, sheet_name: str = 
         raise ExcelProcessingError(
             f"Failed while writing '{target_path}': {exc}"
         ) from exc
+
+
+def write_done_multisheet_excel(
+    sheets_data: List[Tuple[str, pd.DataFrame]],
+    output_path: str,
+    custom_header_styles: Dict[str, Tuple[str, str]],
+) -> None:
+    target_path = Path(output_path)
+    os.makedirs(target_path.parent, exist_ok=True)
+
+    workbook = xlsxwriter.Workbook(
+        str(target_path),
+        {
+            "strings_to_urls": False,
+            "strings_to_formulas": False,
+            "strings_to_numbers": False,
+        },
+    )
+
+    try:
+        base_header_fmt = workbook.add_format(
+            {
+                "bold": True,
+                "font_name": "Calibri",
+                "font_size": 11,
+                "font_color": "#FFFFFF",
+                "bg_color": "#002060",
+                "border": 1,
+                "border_color": "#000000",
+                "align": "left",
+                "valign": "vcenter",
+            }
+        )
+
+        custom_fmt_cache: Dict[str, xlsxwriter.format.Format] = {}
+        for col_name, (bg_hex, fg_hex) in custom_header_styles.items():
+            custom_fmt_cache[col_name] = workbook.add_format(
+                {
+                    "bold": False,
+                    "font_name": "Calibri",
+                    "font_size": 11,
+                    "font_color": fg_hex,
+                    "bg_color": bg_hex,
+                    "border": 1,
+                    "border_color": "#000000",
+                    "align": "left",
+                    "valign": "vcenter",
+                }
+            )
+
+        data_cell_fmt = workbook.add_format(
+            {
+                "font_name": "Calibri",
+                "font_size": 11,
+                "num_format": "@",
+                "border": 1,
+                "border_color": "#000000",
+            }
+        )
+
+        used_names: set[str] = set()
+        for raw_sheet_name, df in sheets_data:
+            base_name = _sanitize_sheet_name(raw_sheet_name)
+            sheet_name = base_name
+            counter = 2
+            while sheet_name.lower() in used_names:
+                suffix = f"_{counter}"
+                sheet_name = f"{base_name[:31 - len(suffix)]}{suffix}"
+                counter += 1
+            used_names.add(sheet_name.lower())
+
+            worksheet = workbook.add_worksheet(sheet_name)
+            columns = [str(col) for col in df.columns]
+            worksheet.set_row(0, 22)
+
+            for col_idx, col_name in enumerate(columns):
+                hdr_fmt = custom_fmt_cache.get(col_name, base_header_fmt)
+                worksheet.write_string(0, col_idx, col_name, hdr_fmt)
+
+            for row_idx, row_values in enumerate(df.itertuples(index=False, name=None), start=1):
+                for col_idx, value in enumerate(row_values):
+                    cell_str = "" if value is None else str(value)
+                    worksheet.write_string(row_idx, col_idx, cell_str, data_cell_fmt)
+
+            worksheet.freeze_panes(1, 0)
+
+            if columns:
+                worksheet.autofilter(0, 0, len(df), len(columns) - 1)
+
+            for col_idx, col_name in enumerate(columns):
+                header_only_width = max(len(col_name) + 5, 10)
+                worksheet.set_column(col_idx, col_idx, header_only_width)
+
+        workbook.close()
+    except (FileCreateError, PermissionError) as exc:
+        raise LockedFileError(
+            f"Cannot write to '{target_path}'. Close the file if it is open in Excel and try again."
+        ) from exc
+    except Exception as exc:
+        raise ExcelProcessingError(
+            f"Failed while writing '{target_path}': {exc}"
+        ) from exc

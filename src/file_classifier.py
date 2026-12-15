@@ -11,13 +11,19 @@ ROLE_TASK1_DELETE_COO = "task1_delete_coo"
 ROLE_TASK2_FILE1 = "task2_file1"
 ROLE_TASK2_FILE2 = "task2_file2"
 ROLE_TASK2_FILE3 = "task2_file3"
+ROLE_COO_TARIFF = "coo_tariff"
+ROLE_PROCESSED_FILE2 = "processed_file2"
+ROLE_PROCESSED_FILE3 = "processed_file3"
 ROLE_UNKNOWN = "unknown"
 
 ROLE_DISPLAY_NAMES: Dict[str, str] = {
-    ROLE_TASK1_DELETE_COO: "Delete Coo Source Workbook (Task 1)",
+    ROLE_TASK1_DELETE_COO: "Delete Coo Source Workbook",
     ROLE_TASK2_FILE1: "File 1: Parts Export By Part Man (Output)",
     ROLE_TASK2_FILE2: "File 2: Portal Sources Export By Part Man (Output)",
     ROLE_TASK2_FILE3: "File 3: Parts Portal Export By Part And Man (Output)",
+    ROLE_COO_TARIFF: "CoO Tariff Workbook (Partlocations)",
+    ROLE_PROCESSED_FILE2: "Processed Portal Sources Output (with Key)",
+    ROLE_PROCESSED_FILE3: "Processed Parts Portal Output (with Key)",
     ROLE_UNKNOWN: "Unrecognized Excel Schema",
 }
 
@@ -49,6 +55,13 @@ FILE3_SIGNATURE = {
     "FacilityType",
     "HistoryFlag",
     "IsDeleted",
+}
+
+COO_TARIFF_SIGNATURE = {
+    "PartNumber",
+    "CompanyName",
+    "CoO-US",
+    "CoO-EU",
 }
 
 EXCEL_EXTENSIONS = {".xlsx", ".xlsb", ".xls"}
@@ -90,8 +103,26 @@ def classify_excel_file(file_path: str) -> FileClassification:
             reason="Workbook contains no worksheets.",
         )
 
+    if "Partlocations" in sheets_headers:
+        pl_cols = set(sheets_headers["Partlocations"])
+        if COO_TARIFF_SIGNATURE.issubset(pl_cols):
+            return FileClassification(
+                path=str(path),
+                role=ROLE_COO_TARIFF,
+                role_label=ROLE_DISPLAY_NAMES[ROLE_COO_TARIFF],
+                reason="Matched CoO Tariff schema on 'Partlocations'.",
+            )
+
     first_sheet = next(iter(sheets_headers))
     first_cols = set(sheets_headers[first_sheet])
+
+    if COO_TARIFF_SIGNATURE.issubset(first_cols) and len(first_cols) <= 6:
+        return FileClassification(
+            path=str(path),
+            role=ROLE_COO_TARIFF,
+            role_label=ROLE_DISPLAY_NAMES[ROLE_COO_TARIFF],
+            reason=f"Matched CoO Tariff schema on '{first_sheet}'.",
+        )
 
     if FILE1_SIGNATURE.issubset(first_cols):
         return FileClassification(
@@ -102,19 +133,33 @@ def classify_excel_file(file_path: str) -> FileClassification:
         )
 
     if FILE2_SIGNATURE.issubset(first_cols):
+        if "Key[P+M+C+New Facility]" in first_cols:
+            return FileClassification(
+                path=str(path),
+                role=ROLE_PROCESSED_FILE2,
+                role_label=ROLE_DISPLAY_NAMES[ROLE_PROCESSED_FILE2],
+                reason=f"Matched Processed Portal Sources schema (with Key) on '{first_sheet}'.",
+            )
         return FileClassification(
             path=str(path),
             role=ROLE_TASK2_FILE2,
             role_label=ROLE_DISPLAY_NAMES[ROLE_TASK2_FILE2],
-            reason=f"Matched Portal Sources Output schema (ZPart/ZCompany/Facility Type) on '{first_sheet}'.",
+            reason=f"Matched Portal Sources Output schema on '{first_sheet}'.",
         )
 
     if FILE3_SIGNATURE.issubset(first_cols):
+        if "Key[P+M+C+New Facility]" in first_cols:
+            return FileClassification(
+                path=str(path),
+                role=ROLE_PROCESSED_FILE3,
+                role_label=ROLE_DISPLAY_NAMES[ROLE_PROCESSED_FILE3],
+                reason=f"Matched Processed Parts Portal schema (with Key) on '{first_sheet}'.",
+            )
         return FileClassification(
             path=str(path),
             role=ROLE_TASK2_FILE3,
             role_label=ROLE_DISPLAY_NAMES[ROLE_TASK2_FILE3],
-            reason=f"Matched Parts Portal Output schema (partnumber/companyname/FacilityType) on '{first_sheet}'.",
+            reason=f"Matched Parts Portal Output schema on '{first_sheet}'.",
         )
 
     non_empty_sheets = [
@@ -136,6 +181,13 @@ def classify_excel_file(file_path: str) -> FileClassification:
                 role_label="Generated Portal Input File",
                 reason="This is a 2-column Portal Input file, not a Delete Coo workbook or Portal Output.",
             )
+        if slug.endswith("done"):
+            return FileClassification(
+                path=str(path),
+                role=ROLE_UNKNOWN,
+                role_label="Already Processed _Done Workbook",
+                reason="This file already has the _Done output suffix.",
+            )
         return FileClassification(
             path=str(path),
             role=ROLE_TASK1_DELETE_COO,
@@ -147,7 +199,7 @@ def classify_excel_file(file_path: str) -> FileClassification:
         path=str(path),
         role=ROLE_UNKNOWN,
         role_label=ROLE_DISPLAY_NAMES[ROLE_UNKNOWN],
-        reason=f"Columns on '{first_sheet}' do not match any expected Delete Coo or Portal Output schema.",
+        reason=f"Columns on '{first_sheet}' do not match any expected workflow schema.",
     )
 
 
@@ -155,12 +207,11 @@ def get_downloads_directory() -> Path:
     return Path.home() / "Downloads"
 
 
-def scan_downloads_for_roles(
+def scan_folder_for_roles(
     target_roles: List[str],
-    downloads_dir: Optional[Path] = None,
+    folder: Path,
     max_files_to_inspect: int = 80,
 ) -> Dict[str, FileClassification]:
-    folder = downloads_dir or get_downloads_directory()
     found: Dict[str, FileClassification] = {}
     if not folder.is_dir():
         return found
@@ -184,3 +235,15 @@ def scan_downloads_for_roles(
             needed.remove(classification.role)
 
     return found
+
+
+def scan_downloads_for_roles(
+    target_roles: List[str],
+    downloads_dir: Optional[Path] = None,
+    max_files_to_inspect: int = 80,
+) -> Dict[str, FileClassification]:
+    return scan_folder_for_roles(
+        target_roles=target_roles,
+        folder=downloads_dir or get_downloads_directory(),
+        max_files_to_inspect=max_files_to_inspect,
+    )

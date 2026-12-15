@@ -32,7 +32,10 @@ except Exception:
 
 from excel_io import ExcelProcessingError
 from file_classifier import (
+    ROLE_COO_TARIFF,
     ROLE_DISPLAY_NAMES,
+    ROLE_PROCESSED_FILE2,
+    ROLE_PROCESSED_FILE3,
     ROLE_TASK1_DELETE_COO,
     ROLE_TASK2_FILE1,
     ROLE_TASK2_FILE2,
@@ -40,13 +43,16 @@ from file_classifier import (
     classify_excel_file,
     get_downloads_directory,
     scan_downloads_for_roles,
+    scan_folder_for_roles,
 )
 from processors import (
     TASK1_OUTPUT_FILENAMES,
     Task1Result,
     Task2Result,
+    Task3Result,
     run_task1_pipeline,
     run_task2_pipeline,
+    run_task3_pipeline,
 )
 
 EXCEL_FILETYPES = [
@@ -107,8 +113,8 @@ class DeleteCooApp(_BaseWindow):
         ctk.set_default_color_theme("blue")
 
         self.title("Delete Coo Suite — Enterprise Excel Pipeline")
-        self.geometry("1160x820")
-        self.minsize(1020, 740)
+        self.geometry("1180x850")
+        self.minsize(1040, 760)
         self.configure(fg_color=PALETTE["app_bg"])
 
         self._event_queue: queue.Queue[tuple] = queue.Queue()
@@ -119,11 +125,18 @@ class DeleteCooApp(_BaseWindow):
         self._portals_root_dir: Optional[str] = None
         self._portals_input_dir: Optional[str] = None
         self._portals_output_dir: Optional[str] = None
+        self._done_file_path: Optional[str] = None
 
         self._delete_coo_var = ctk.StringVar()
         self._file1_var = ctk.StringVar()
         self._file2_var = ctk.StringVar()
         self._file3_var = ctk.StringVar()
+
+        self._t3_data_var = ctk.StringVar()
+        self._t3_tariff_var = ctk.StringVar()
+        self._t3_sources_var = ctk.StringVar()
+        self._t3_parts_var = ctk.StringVar()
+
         self._status_var = ctk.StringVar(value="READY")
         self._elapsed_var = ctk.StringVar(value="0.00s")
         self._progress_pct_var = ctk.StringVar(value="0%")
@@ -140,6 +153,12 @@ class DeleteCooApp(_BaseWindow):
             "file2": ctk.StringVar(value="—"),
             "file3": ctk.StringVar(value="—"),
             "filtered": ctk.StringVar(value="—"),
+        }
+        self._t3_kpi_vars: Dict[str, ctk.StringVar] = {
+            "total": ctk.StringVar(value="—"),
+            "keep": ctk.StringVar(value="—"),
+            "delete": ctk.StringVar(value="—"),
+            "found": ctk.StringVar(value="—"),
         }
 
         self._all_action_buttons: List[ctk.CTkButton] = []
@@ -158,7 +177,7 @@ class DeleteCooApp(_BaseWindow):
     def _build_sidebar(self) -> None:
         sidebar = ctk.CTkFrame(
             self,
-            width=260,
+            width=268,
             corner_radius=0,
             fg_color=PALETTE["sidebar_bg"],
             border_width=1,
@@ -174,7 +193,7 @@ class DeleteCooApp(_BaseWindow):
 
         ctk.CTkLabel(
             brand_frame,
-            text="ENTERPRISE EDITION  •  v3.0",
+            text="ENTERPRISE EDITION  •  v4.0",
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=PALETTE["accent"],
         ).pack(anchor="w")
@@ -188,7 +207,7 @@ class DeleteCooApp(_BaseWindow):
 
         ctk.CTkLabel(
             brand_frame,
-            text="Supply Chain & Portal Automation",
+            text="End-to-End CoO & Portal Pipeline",
             font=ctk.CTkFont(size=12),
             text_color=PALETTE["text_secondary"],
         ).pack(anchor="w", pady=(2, 0))
@@ -212,7 +231,7 @@ class DeleteCooApp(_BaseWindow):
             nav_section,
             text="01   Portal Input Generation",
             anchor="w",
-            height=42,
+            height=40,
             corner_radius=10,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=lambda: self._switch_page("task1"),
@@ -223,12 +242,23 @@ class DeleteCooApp(_BaseWindow):
             nav_section,
             text="02   Outputs & CoO Tariff",
             anchor="w",
-            height=42,
+            height=40,
             corner_radius=10,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=lambda: self._switch_page("task2"),
         )
         self.nav_t2_btn.grid(row=2, column=0, pady=(0, 6), sticky="ew")
+
+        self.nav_t3_btn = ctk.CTkButton(
+            nav_section,
+            text="03   Final Reconciliation (_Done)",
+            anchor="w",
+            height=40,
+            corner_radius=10,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=lambda: self._switch_page("task3"),
+        )
+        self.nav_t3_btn.grid(row=3, column=0, pady=(0, 6), sticky="ew")
 
         workspace_card = ctk.CTkFrame(
             sidebar,
@@ -237,7 +267,7 @@ class DeleteCooApp(_BaseWindow):
             border_width=1,
             border_color=PALETTE["border"],
         )
-        workspace_card.grid(row=3, column=0, padx=16, pady=(16, 0), sticky="ew")
+        workspace_card.grid(row=3, column=0, padx=16, pady=(14, 0), sticky="ew")
         workspace_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -252,7 +282,7 @@ class DeleteCooApp(_BaseWindow):
             textvariable=self._workspace_path_var,
             font=ctk.CTkFont(size=11),
             text_color=PALETTE["text_secondary"],
-            wraplength=200,
+            wraplength=205,
             justify="left",
         ).grid(row=1, column=0, padx=12, pady=(0, 8), sticky="w")
 
@@ -368,6 +398,7 @@ class DeleteCooApp(_BaseWindow):
 
         self.task1_page = self._create_task1_page(self.content_container)
         self.task2_page = self._create_task2_page(self.content_container)
+        self.task3_page = self._create_task3_page(self.content_container)
 
         console_card = ctk.CTkFrame(
             main,
@@ -685,7 +716,7 @@ class DeleteCooApp(_BaseWindow):
 
         ctk.CTkLabel(
             drop_zone,
-            text="Files are auto-classified by column schema (even with portal GUID filenames) & routed to their exact slot.",
+            text="Files are auto-classified by column schema & routed to their exact slot.",
             font=ctk.CTkFont(size=11),
             text_color=PALETTE["text_secondary"],
         ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
@@ -803,10 +834,203 @@ class DeleteCooApp(_BaseWindow):
 
         return page
 
+    def _create_task3_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        page = ctk.CTkFrame(parent, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+
+        kpi_strip = self._create_kpi_strip(
+            page,
+            [
+                ("Total _Done Rows", self._t3_kpi_vars["total"]),
+                ("Flag: Keep", self._t3_kpi_vars["keep"]),
+                ("Flag: Delete", self._t3_kpi_vars["delete"]),
+                ("Portal Matches (Src / Prt)", self._t3_kpi_vars["found"]),
+            ],
+        )
+        kpi_strip.grid(row=0, column=0, pady=(0, 10), sticky="ew")
+
+        card = ctk.CTkFrame(
+            page,
+            corner_radius=12,
+            fg_color=PALETTE["card_bg"],
+            border_width=1,
+            border_color=PALETTE["border"],
+        )
+        card.grid(row=1, column=0, sticky="ew")
+        card.grid_columnconfigure(0, weight=1)
+
+        drop_zone = ctk.CTkFrame(
+            card,
+            corner_radius=10,
+            fg_color=PALETTE["dropzone_bg"],
+            border_width=1,
+            border_color=PALETTE["dropzone_border"],
+        )
+        drop_zone.grid(row=0, column=0, padx=18, pady=(12, 6), sticky="ew")
+        drop_zone.grid_columnconfigure(0, weight=1)
+
+        dnd_title = (
+            "Smart Reconciliation Drop Zone — Drop Delete Coo + Portals/Output files or Auto-Load"
+            if DND_AVAILABLE
+            else "One-Click Workspace Auto-Load or Browse individual files below"
+        )
+        ctk.CTkLabel(
+            drop_zone,
+            text=dnd_title,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=PALETTE["accent"],
+        ).grid(row=0, column=0, padx=14, pady=(8, 2), sticky="w")
+
+        ctk.CTkLabel(
+            drop_zone,
+            text="Updates CoO Tariff with Key(P+M) and exports <Delete Coo>_Done.xlsx with color-coded headers & borders.",
+            font=ctk.CTkFont(size=11),
+            text_color=PALETTE["text_secondary"],
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
+
+        self.t3_auto_btn = ctk.CTkButton(
+            drop_zone,
+            text="Auto-Load from Workspace",
+            width=195,
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=PALETTE["smart_btn"],
+            hover_color=PALETTE["smart_hover"],
+            command=self._auto_load_task3,
+        )
+        self.t3_auto_btn.grid(row=0, column=1, rowspan=2, padx=14, pady=8, sticky="e")
+        self._all_action_buttons.append(self.t3_auto_btn)
+
+        self._register_drop_target(drop_zone, self._handle_task3_drop)
+
+        selectors = [
+            (
+                "1. Delete Coo Master Workbook (All Sheets)  →  Target for _Done.xlsx",
+                self._t3_data_var,
+                ROLE_TASK1_DELETE_COO,
+                "Select or drop Delete Coo workbook...",
+            ),
+            (
+                "2. CoO Tariff.xlsx (Partlocations)  →  Adds Key(P+M) & populates CoO-US / CoO-EU",
+                self._t3_tariff_var,
+                ROLE_COO_TARIFF,
+                "Select or drop CoO Tariff.xlsx from Portals/Output...",
+            ),
+            (
+                "3. Processed Portal Sources Output  →  Populates Portal Sources Status (Found / Not Found)",
+                self._t3_sources_var,
+                ROLE_PROCESSED_FILE2,
+                "Select or drop processed Portal Sources file from Portals/Output...",
+            ),
+            (
+                "4. Processed Parts Portal Output  →  Populates Parts Portal Status (Found / Not Found)",
+                self._t3_parts_var,
+                ROLE_PROCESSED_FILE3,
+                "Select or drop processed Parts Portal file from Portals/Output...",
+            ),
+        ]
+
+        for idx, (label_text, var, expected_role, placeholder) in enumerate(selectors):
+            row_base = (idx * 2) + 1
+            ctk.CTkLabel(
+                card,
+                text=label_text,
+                font=ctk.CTkFont(size=10, weight="bold"),
+                text_color=PALETTE["text_muted"],
+            ).grid(row=row_base, column=0, padx=18, pady=(5, 2), sticky="w")
+
+            row_frame = ctk.CTkFrame(card, fg_color="transparent")
+            row_frame.grid(row=row_base + 1, column=0, padx=18, pady=(0, 1), sticky="ew")
+            row_frame.grid_columnconfigure(0, weight=1)
+
+            entry = ctk.CTkEntry(
+                row_frame,
+                textvariable=var,
+                placeholder_text=placeholder,
+                height=29,
+                corner_radius=7,
+                fg_color=PALETTE["subcard_bg"],
+                border_color=PALETTE["border"],
+                text_color=PALETTE["text_primary"],
+                state="readonly",
+            )
+            entry.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+            self._register_drop_target(entry, self._handle_task3_drop)
+
+            btn = ctk.CTkButton(
+                row_frame,
+                text="Browse",
+                width=95,
+                height=29,
+                corner_radius=7,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                fg_color=PALETTE["secondary_btn"],
+                hover_color=PALETTE["secondary_hover"],
+                text_color=PALETTE["text_primary"],
+                command=lambda r=expected_role, t=label_text: self._browse_task3_slot(r, t),
+            )
+            btn.grid(row=0, column=1)
+            self._all_action_buttons.append(btn)
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.grid(row=9, column=0, padx=18, pady=(10, 12), sticky="ew")
+
+        self.t3_run_btn = ctk.CTkButton(
+            btn_row,
+            text="Run Task 3  —  Generate Final _Done Workbook",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=38,
+            width=335,
+            corner_radius=8,
+            fg_color=PALETTE["accent"],
+            hover_color=PALETTE["accent_hover"],
+            command=self._start_task3,
+        )
+        self.t3_run_btn.grid(row=0, column=0, padx=(0, 10))
+        self._all_action_buttons.append(self.t3_run_btn)
+
+        self.t3_open_btn = ctk.CTkButton(
+            btn_row,
+            text="Open _Done File",
+            height=38,
+            width=155,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=PALETTE["secondary_btn"],
+            hover_color=PALETTE["secondary_hover"],
+            text_color=PALETTE["text_primary"],
+            state="disabled",
+            command=self._open_done_file,
+        )
+        self.t3_open_btn.grid(row=0, column=1)
+
+        return page
+
     def _switch_page(self, page_key: str) -> None:
         self._active_page = page_key
         self.task1_page.grid_forget()
         self.task2_page.grid_forget()
+        self.task3_page.grid_forget()
+
+        nav_buttons = {
+            "task1": self.nav_t1_btn,
+            "task2": self.nav_t2_btn,
+            "task3": self.nav_t3_btn,
+        }
+        for key, btn in nav_buttons.items():
+            if key == page_key:
+                btn.configure(
+                    fg_color=PALETTE["nav_active_bg"],
+                    text_color=PALETTE["nav_active_text"],
+                    hover_color=PALETTE["nav_active_bg"],
+                )
+            else:
+                btn.configure(
+                    fg_color="transparent",
+                    text_color=PALETTE["text_secondary"],
+                    hover_color=PALETTE["nav_hover"],
+                )
 
         if page_key == "task1":
             self.task1_page.grid(row=0, column=0, sticky="ew")
@@ -814,32 +1038,19 @@ class DeleteCooApp(_BaseWindow):
             self.page_subtitle_lbl.configure(
                 text="Consolidate multi-sheet Delete Coo data, deduplicate pairs, and export to Portals/Input"
             )
-            self.nav_t1_btn.configure(
-                fg_color=PALETTE["nav_active_bg"],
-                text_color=PALETTE["nav_active_text"],
-                hover_color=PALETTE["nav_active_bg"],
-            )
-            self.nav_t2_btn.configure(
-                fg_color="transparent",
-                text_color=PALETTE["text_secondary"],
-                hover_color=PALETTE["nav_hover"],
-            )
-        else:
+        elif page_key == "task2":
             self.task2_page.grid(row=0, column=0, sticky="ew")
             self.page_title_lbl.configure(text="Task 2: Portal Outputs & CoO Tariff")
             self.page_subtitle_lbl.configure(
                 text="Generate CoO Tariff (Partlocations) from File 1 and filter/enrich Files 2 & 3 into Portals/Output"
             )
-            self.nav_t2_btn.configure(
-                fg_color=PALETTE["nav_active_bg"],
-                text_color=PALETTE["nav_active_text"],
-                hover_color=PALETTE["nav_active_bg"],
+        else:
+            self.task3_page.grid(row=0, column=0, sticky="ew")
+            self.page_title_lbl.configure(text="Task 3: Final Reconciliation & _Done Export")
+            self.page_subtitle_lbl.configure(
+                text="Enrich all Delete Coo sheets with CoO-US/EU, Keep/Delete Flags, and Portal Statuses"
             )
-            self.nav_t1_btn.configure(
-                fg_color="transparent",
-                text_color=PALETTE["text_secondary"],
-                hover_color=PALETTE["nav_hover"],
-            )
+            self._sync_task3_defaults_silently()
 
     def _change_theme(self, mode: str) -> None:
         ctk.set_appearance_mode(mode)
@@ -858,7 +1069,9 @@ class DeleteCooApp(_BaseWindow):
     def _assign_task1_file(self, file_path: str) -> bool:
         info = classify_excel_file(file_path)
         if info.role != ROLE_TASK1_DELETE_COO:
-            self._append_log(f"REJECTED for Task 1: {Path(file_path).name} -> {info.role_label} ({info.reason})")
+            self._append_log(
+                f"REJECTED for Task 1: {Path(file_path).name} -> {info.role_label} ({info.reason})"
+            )
             messagebox.showerror(
                 "Wrong File Schema for Task 1",
                 f"The selected file does not match a 'Delete Coo' workbook.\n\n"
@@ -868,6 +1081,8 @@ class DeleteCooApp(_BaseWindow):
             return False
 
         self._delete_coo_var.set(info.path)
+        if not self._t3_data_var.get().strip():
+            self._t3_data_var.set(info.path)
         portals_preview = Path(info.path).parent / "Portals"
         self._workspace_path_var.set(str(portals_preview))
         self._append_log(f"Loaded Task 1 Source: {Path(info.path).name} ({info.reason})")
@@ -1004,6 +1219,167 @@ class DeleteCooApp(_BaseWindow):
             summary_msg += "\n\nNot found:\n" + "\n".join(missing_lines)
         messagebox.showinfo("Downloads Auto-Fetch Complete", summary_msg)
 
+    def _sync_task3_defaults_silently(self) -> None:
+        t1_src = self._delete_coo_var.get().strip()
+        if t1_src and not self._t3_data_var.get().strip():
+            self._t3_data_var.set(t1_src)
+
+        out_dir = self._portals_output_dir
+        if not out_dir and t1_src:
+            candidate = Path(t1_src).resolve().parent / "Portals" / "Output"
+            if candidate.is_dir():
+                out_dir = str(candidate)
+
+        if out_dir and os.path.isdir(out_dir):
+            found = scan_folder_for_roles(
+                [ROLE_COO_TARIFF, ROLE_PROCESSED_FILE2, ROLE_PROCESSED_FILE3],
+                Path(out_dir),
+            )
+            if ROLE_COO_TARIFF in found and not self._t3_tariff_var.get().strip():
+                self._t3_tariff_var.set(found[ROLE_COO_TARIFF].path)
+            if ROLE_PROCESSED_FILE2 in found and not self._t3_sources_var.get().strip():
+                self._t3_sources_var.set(found[ROLE_PROCESSED_FILE2].path)
+            if ROLE_PROCESSED_FILE3 in found and not self._t3_parts_var.get().strip():
+                self._t3_parts_var.set(found[ROLE_PROCESSED_FILE3].path)
+
+    def _assign_task3_files(
+        self,
+        paths: List[str],
+        strict_expected_role: Optional[str] = None,
+    ) -> None:
+        slot_vars = {
+            ROLE_TASK1_DELETE_COO: self._t3_data_var,
+            ROLE_COO_TARIFF: self._t3_tariff_var,
+            ROLE_PROCESSED_FILE2: self._t3_sources_var,
+            ROLE_PROCESSED_FILE3: self._t3_parts_var,
+        }
+
+        routed: List[str] = []
+        rejected: List[str] = []
+
+        for raw_path in paths:
+            info = classify_excel_file(raw_path)
+            fname = Path(raw_path).name
+
+            if strict_expected_role and info.role != strict_expected_role:
+                rejected.append(
+                    f"• {fname}: Expected {ROLE_DISPLAY_NAMES[strict_expected_role]}, "
+                    f"but detected {info.role_label}."
+                )
+                self._append_log(
+                    f"SCHEMA MISMATCH: {fname} rejected for {ROLE_DISPLAY_NAMES[strict_expected_role]} "
+                    f"(detected {info.role_label})."
+                )
+                continue
+
+            if info.role in slot_vars:
+                slot_vars[info.role].set(info.path)
+                routed.append(f"• {ROLE_DISPLAY_NAMES[info.role]} <- {fname}")
+                self._append_log(f"Routed {fname} -> {ROLE_DISPLAY_NAMES[info.role]}")
+            else:
+                rejected.append(f"• {fname}: {info.role_label} ({info.reason})")
+                self._append_log(f"REJECTED {fname}: {info.reason}")
+
+        if rejected:
+            messagebox.showwarning(
+                "Schema Validation Warning",
+                "Some files were blocked to prevent wrong-file errors:\n\n"
+                + "\n".join(rejected)
+                + (
+                    "\n\nSuccessfully routed:\n" + "\n".join(routed)
+                    if routed
+                    else ""
+                ),
+            )
+
+    def _browse_task3_slot(self, expected_role: str, dialog_title: str) -> None:
+        initial_dir = None
+        if expected_role != ROLE_TASK1_DELETE_COO and self._portals_output_dir:
+            if os.path.isdir(self._portals_output_dir):
+                initial_dir = self._portals_output_dir
+
+        selected = filedialog.askopenfilename(
+            title=dialog_title,
+            initialdir=initial_dir,
+            filetypes=EXCEL_FILETYPES,
+        )
+        if selected:
+            self._assign_task3_files([selected], strict_expected_role=expected_role)
+
+    def _handle_task3_drop(self, paths: List[str]) -> None:
+        if self._is_running or not paths:
+            return
+        self._assign_task3_files(paths, strict_expected_role=None)
+
+    def _auto_load_task3(self) -> None:
+        if self._is_running:
+            return
+
+        t1_src = self._delete_coo_var.get().strip() or self._t3_data_var.get().strip()
+        if t1_src and Path(t1_src).is_file():
+            self._t3_data_var.set(str(Path(t1_src).resolve()))
+        else:
+            found_dc = scan_downloads_for_roles([ROLE_TASK1_DELETE_COO])
+            if ROLE_TASK1_DELETE_COO in found_dc:
+                self._t3_data_var.set(found_dc[ROLE_TASK1_DELETE_COO].path)
+                t1_src = found_dc[ROLE_TASK1_DELETE_COO].path
+
+        search_folders: List[Path] = []
+        if self._portals_output_dir and os.path.isdir(self._portals_output_dir):
+            search_folders.append(Path(self._portals_output_dir))
+        if t1_src and Path(t1_src).is_file():
+            candidate_out = Path(t1_src).resolve().parent / "Portals" / "Output"
+            if candidate_out.is_dir() and candidate_out not in search_folders:
+                search_folders.append(candidate_out)
+        downloads = get_downloads_directory()
+        if downloads.is_dir() and downloads not in search_folders:
+            search_folders.append(downloads)
+
+        needed_roles = [ROLE_COO_TARIFF, ROLE_PROCESSED_FILE2, ROLE_PROCESSED_FILE3]
+        resolved: Dict[str, str] = {}
+
+        for folder in search_folders:
+            remaining = [r for r in needed_roles if r not in resolved]
+            if not remaining:
+                break
+            found = scan_folder_for_roles(remaining, folder)
+            for role, item in found.items():
+                resolved[role] = item.path
+
+        if ROLE_COO_TARIFF in resolved:
+            self._t3_tariff_var.set(resolved[ROLE_COO_TARIFF])
+        if ROLE_PROCESSED_FILE2 in resolved:
+            self._t3_sources_var.set(resolved[ROLE_PROCESSED_FILE2])
+        if ROLE_PROCESSED_FILE3 in resolved:
+            self._t3_parts_var.set(resolved[ROLE_PROCESSED_FILE3])
+
+        summary = []
+        for label, var in [
+            ("Delete Coo Master", self._t3_data_var),
+            ("CoO Tariff", self._t3_tariff_var),
+            ("Portal Sources (Processed)", self._t3_sources_var),
+            ("Parts Portal (Processed)", self._t3_parts_var),
+        ]:
+            val = var.get().strip()
+            if val:
+                summary.append(f"✓ {label}: {Path(val).name}")
+                self._append_log(f"Task 3 Auto-Loaded {label} -> {Path(val).name}")
+            else:
+                summary.append(f"✗ {label}: Not found")
+
+        messagebox.showinfo("Workspace Auto-Load Summary", "\n".join(summary))
+
+    def _open_done_file(self) -> None:
+        if not self._done_file_path or not os.path.isfile(self._done_file_path):
+            messagebox.showwarning("File Not Found", "_Done workbook has not been generated yet.")
+            return
+        if sys.platform == "win32":
+            os.startfile(self._done_file_path)
+        elif sys.platform == "darwin":
+            subprocess.run(["open", self._done_file_path], check=False)
+        else:
+            subprocess.run(["xdg-open", self._done_file_path], check=False)
+
     def _reset_workspace(self) -> None:
         if self._is_running:
             return
@@ -1011,14 +1387,24 @@ class DeleteCooApp(_BaseWindow):
         self._file1_var.set("")
         self._file2_var.set("")
         self._file3_var.set("")
+        self._t3_data_var.set("")
+        self._t3_tariff_var.set("")
+        self._t3_sources_var.set("")
+        self._t3_parts_var.set("")
         self._portals_root_dir = None
         self._portals_input_dir = None
         self._portals_output_dir = None
+        self._done_file_path = None
         self._workspace_path_var.set("Select Delete Coo workbook to initialize")
         self.open_root_btn.configure(state="disabled")
         self.t1_open_btn.configure(state="disabled")
         self.t2_open_btn.configure(state="disabled")
-        for var in list(self._t1_kpi_vars.values()) + list(self._t2_kpi_vars.values()):
+        self.t3_open_btn.configure(state="disabled")
+        for var in (
+            list(self._t1_kpi_vars.values())
+            + list(self._t2_kpi_vars.values())
+            + list(self._t3_kpi_vars.values())
+        ):
             var.set("—")
         self.progress_bar.set(0.0)
         self._progress_pct_var.set("0%")
@@ -1141,6 +1527,43 @@ class DeleteCooApp(_BaseWindow):
 
         self._start_worker(worker, "RUNNING TASK 2")
 
+    def _start_task3(self) -> None:
+        d_path = self._t3_data_var.get().strip()
+        t_path = self._t3_tariff_var.get().strip()
+        s_path = self._t3_sources_var.get().strip()
+        p_path = self._t3_parts_var.get().strip()
+
+        if not all([d_path, t_path, s_path, p_path]):
+            messagebox.showwarning(
+                "Missing Required Files",
+                "Task 3 requires all 4 files:\n"
+                "1. Delete Coo Master Workbook\n"
+                "2. CoO Tariff.xlsx\n"
+                "3. Processed Portal Sources Output\n"
+                "4. Processed Parts Portal Output\n\n"
+                "Click 'Auto-Load from Workspace' or select/drop each file.",
+            )
+            return
+
+        self._append_log("=" * 72)
+        self._append_log("Starting Task 3: Final Reconciliation & _Done Workbook Generation...")
+
+        def worker() -> None:
+            try:
+                result = run_task3_pipeline(
+                    delete_coo_path=d_path,
+                    coo_tariff_path=t_path,
+                    portal_sources_path=s_path,
+                    parts_portal_path=p_path,
+                    log_fn=lambda msg: self._event_queue.put(("log", msg)),
+                    progress_fn=lambda val: self._event_queue.put(("progress", val)),
+                )
+                self._event_queue.put(("task3_done", result))
+            except Exception as exc:
+                self._event_queue.put(("error", exc))
+
+        self._start_worker(worker, "RUNNING TASK 3")
+
     def _poll_event_queue(self) -> None:
         if self._is_running and self._task_start_time is not None:
             elapsed = time.perf_counter() - self._task_start_time
@@ -1200,6 +1623,13 @@ class DeleteCooApp(_BaseWindow):
                     self.open_root_btn.configure(state="normal")
                     self.t2_open_btn.configure(state="normal")
 
+                    if result2.coo_tariff_stats is not None:
+                        self._t3_tariff_var.set(result2.coo_tariff_stats.output_path)
+                    if result2.file2_stats is not None:
+                        self._t3_sources_var.set(result2.file2_stats.output_path)
+                    if result2.file3_stats is not None:
+                        self._t3_parts_var.set(result2.file3_stats.output_path)
+
                     total_filtered = 0
                     summary_lines: List[str] = []
 
@@ -1242,6 +1672,37 @@ class DeleteCooApp(_BaseWindow):
                         f"Completed in {elapsed:.2f}s:\n\n"
                         + "\n".join(summary_lines)
                         + f"\n\nSaved inside Portals/Output:\n{result2.output_dir}",
+                    )
+
+                elif event_type == "task3_done":
+                    result3: Task3Result = payload
+                    elapsed = self._finalize_run("COMPLETED", "ok")
+                    self._done_file_path = result3.done_output_path
+                    self.t3_open_btn.configure(state="normal")
+
+                    self._t3_kpi_vars["total"].set(f"{result3.total_rows:,}")
+                    self._t3_kpi_vars["keep"].set(f"{result3.total_keep:,}")
+                    self._t3_kpi_vars["delete"].set(f"{result3.total_delete:,}")
+                    self._t3_kpi_vars["found"].set(
+                        f"{result3.total_portal_sources_found:,} / {result3.total_parts_portal_found:,}"
+                    )
+
+                    sheet_lines = [
+                        f"• {s.sheet_name}: {s.total_rows:,} rows "
+                        f"(Keep: {s.keep_count:,} | Delete: {s.delete_count:,})"
+                        for s in result3.sheets_stats
+                    ]
+
+                    self._append_log(
+                        f"Task 3 finished in {elapsed:.2f}s — Exported: {result3.done_output_path}"
+                    )
+                    messagebox.showinfo(
+                        "Task 3 Complete — _Done Workbook Ready",
+                        f"Final reconciliation completed in {elapsed:.2f}s.\n\n"
+                        + "\n".join(sheet_lines)
+                        + f"\n\nPortal Sources Found: {result3.total_portal_sources_found:,}"
+                        + f"\nParts Portal Found: {result3.total_parts_portal_found:,}"
+                        + f"\n\nFinal File Saved To:\n{result3.done_output_path}",
                     )
 
                 elif event_type == "error":

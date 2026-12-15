@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from excel_io import (
@@ -11,6 +12,7 @@ from excel_io import (
     MissingColumnsError,
     read_all_sheets_as_strings,
     read_first_sheet_as_strings,
+    write_done_multisheet_excel,
     write_formatted_excel,
     write_portal_input_excel,
 )
@@ -55,6 +57,31 @@ FILE3_REQUIRED_COLUMNS: List[str] = [
     "partnumber",
     "companyname",
 ]
+
+TASK3_REQUIRED_COLUMNS: List[str] = [
+    "PartNumber",
+    "CompanyName",
+    "CountryName",
+    "Main",
+]
+
+COO_TARIFF_REQUIRED_COLUMNS: List[str] = [
+    "PartNumber",
+    "CompanyName",
+    "CoO-US",
+    "CoO-EU",
+]
+
+DONE_CUSTOM_HEADER_STYLES: Dict[str, Tuple[str, str]] = {
+    "Key(P+M)": ("#C6E0B4", "#000000"),
+    "CoO-US": ("#C6E0B4", "#000000"),
+    "CoO-EU": ("#C6E0B4", "#000000"),
+    "Flag": ("#C6E0B4", "#000000"),
+    "New_Facility": ("#F4B084", "#000000"),
+    "Key[P+M+C+New Facility]": ("#BDD7EE", "#000000"),
+    "Portal Sources Status": ("#BDD7EE", "#000000"),
+    "Parts Portal Status": ("#BDD7EE", "#000000"),
+}
 
 
 @dataclass
@@ -102,6 +129,28 @@ class Task2Result:
     file3_stats: Optional[FilterStats]
     portals_root_dir: str
     output_dir: str
+
+
+@dataclass
+class SheetDoneStats:
+    sheet_name: str
+    total_rows: int
+    keep_count: int
+    delete_count: int
+    portal_sources_found: int
+    parts_portal_found: int
+
+
+@dataclass
+class Task3Result:
+    sheets_stats: List[SheetDoneStats]
+    total_rows: int
+    total_keep: int
+    total_delete: int
+    total_portal_sources_found: int
+    total_parts_portal_found: int
+    updated_tariff_path: str
+    done_output_path: str
 
 
 def ensure_portals_structure(base_dir: Path) -> Tuple[Path, Path, Path]:
@@ -493,3 +542,214 @@ def _log_filter_summary(
     log_fn(f"    • Removed (IsDeleted == 'Yes'):         -{stats.removed_is_deleted_yes:,}")
     log_fn(f"    • Final rows exported:                  {stats.final_rows:,}")
     log_fn(f"    • Saved to: {stats.output_path}")
+
+
+def _strip_trailing_blank_columns(df: pd.DataFrame) -> pd.DataFrame:
+    cleaned = df.copy()
+    while len(cleaned.columns) > 0:
+        last_col = str(cleaned.columns[-1])
+        is_unnamed = last_col.strip() == "" or last_col.startswith("Unnamed:")
+        is_all_empty = (cleaned.iloc[:, -1].astype(str).str.strip() == "").all()
+        if is_unnamed and is_all_empty:
+            cleaned = cleaned.iloc[:, :-1]
+        else:
+            break
+    return cleaned
+
+
+def _compute_flag_series(
+    country_series: pd.Series,
+    target_coo_series: pd.Series,
+) -> pd.Series:
+    countries = country_series.astype(str).str.strip().str.lower().tolist()
+    targets = target_coo_series.astype(str).str.lower().tolist()
+    flags = [
+        "Keep" if (c != "" and c in t) else "Delete"
+        for c, t in zip(countries, targets)
+    ]
+    return pd.Series(flags, index=country_series.index, dtype="object")
+
+
+def run_task3_pipeline(
+    delete_coo_path: str,
+    coo_tariff_path: str,
+    portal_sources_path: str,
+    parts_portal_path: str,
+    log_fn: Callable[[str], None],
+    progress_fn: Callable[[float], None],
+) -> Task3Result:
+    p_data = Path(delete_coo_path).resolve()
+    p_tariff = Path(coo_tariff_path).resolve()
+    p_sources = Path(portal_sources_path).resolve()
+    p_parts = Path(parts_portal_path).resolve()
+
+    if len({p_data, p_tariff, p_sources, p_parts}) < 4:
+        raise ExcelProcessingError(
+            "All four inputs must be distinct Excel workbooks."
+        )
+
+    log_fn(f"Loading CoO Tariff lookup: {p_tariff.name}")
+    progress_fn(0.06)
+    tariff_sheets = read_all_sheets_as_strings(str(p_tariff))
+    tariff_sheet_name = (
+        "Partlocations" if "Partlocations" in tariff_sheets else next(iter(tariff_sheets))
+    )
+    tariff_df = tariff_sheets[tariff_sheet_name].copy()
+    _validate_columns(
+        tariff_df,
+        COO_TARIFF_REQUIRED_COLUMNS,
+        f"CoO Tariff ('{p_tariff.name}' -> '{tariff_sheet_name}')",
+    )
+
+    if "Key(P+M)" in tariff_df.columns:
+        tariff_df = tariff_df.drop(columns=["Key(P+M)"])
+    tariff_df["Key(P+M)"] = tariff_df["PartNumber"] + tariff_df["CompanyName"]
+
+    write_formatted_excel(tariff_df, str(p_tariff), sheet_name=tariff_sheet_name)
+    log_fn(
+        f"  - Added 'Key(P+M)' column and updated CoO Tariff ({len(tariff_df):,} rows): {p_tariff}"
+    )
+
+    dedup_tariff = tariff_df.drop_duplicates(subset=["Key(P+M)"], keep="first")
+    coo_us_lookup: Dict[str, str] = dict(zip(dedup_tariff["Key(P+M)"], dedup_tariff["CoO-US"]))
+    coo_eu_lookup: Dict[str, str] = dict(zip(dedup_tariff["Key(P+M)"], dedup_tariff["CoO-EU"]))
+    progress_fn(0.18)
+
+    log_fn(f"Loading Portal Sources keys: {p_sources.name}")
+    _, df_sources = read_first_sheet_as_strings(str(p_sources))
+    _validate_columns(
+        df_sources,
+        ["Key[P+M+C+New Facility]"],
+        f"Portal Sources ('{p_sources.name}')",
+    )
+    portal_sources_keys = set(df_sources["Key[P+M+C+New Facility]"].tolist())
+    portal_sources_keys.discard("")
+    log_fn(f"  - Indexed {len(portal_sources_keys):,} unique Portal Sources keys.")
+    progress_fn(0.28)
+
+    log_fn(f"Loading Parts Portal keys: {p_parts.name}")
+    _, df_parts = read_first_sheet_as_strings(str(p_parts))
+    _validate_columns(
+        df_parts,
+        ["Key[P+M+C+New Facility]"],
+        f"Parts Portal ('{p_parts.name}')",
+    )
+    parts_portal_keys = set(df_parts["Key[P+M+C+New Facility]"].tolist())
+    parts_portal_keys.discard("")
+    log_fn(f"  - Indexed {len(parts_portal_keys):,} unique Parts Portal keys.")
+    progress_fn(0.38)
+
+    log_fn(f"Reading multi-sheet source data (read-only): {p_data.name}")
+    raw_data_sheets = read_all_sheets_as_strings(str(p_data))
+    total_sheets = len(raw_data_sheets)
+    log_fn(f"Detected {total_sheets} worksheet(s) in '{p_data.name}'.")
+
+    enriched_sheets: List[Tuple[str, pd.DataFrame]] = []
+    sheets_stats: List[SheetDoneStats] = []
+
+    derived_cols_to_replace = list(DONE_CUSTOM_HEADER_STYLES.keys())
+
+    for idx, (sheet_name, raw_df) in enumerate(raw_data_sheets.items(), start=1):
+        if raw_df.empty and len(raw_df.columns) == 0:
+            log_fn(f"  - Worksheet '{sheet_name}': empty sheet preserved.")
+            enriched_sheets.append((sheet_name, raw_df))
+            continue
+
+        df = _strip_trailing_blank_columns(raw_df)
+        _validate_columns(df, TASK3_REQUIRED_COLUMNS, f"worksheet '{sheet_name}'")
+
+        existing_drop = [c for c in derived_cols_to_replace if c in df.columns]
+        if existing_drop:
+            df = df.drop(columns=existing_drop)
+
+        main_clean = df["Main"].str.strip()
+        is_fab = main_clean == "Fabrication"
+        is_eu_group = main_clean == "IC Assembly|Assembly|Factory"
+
+        key_pm = df["PartNumber"] + df["CompanyName"]
+
+        coo_us_mapped = key_pm.map(coo_us_lookup).fillna("")
+        coo_us_col = np.where(is_fab, coo_us_mapped, "")
+
+        coo_eu_mapped = key_pm.map(coo_eu_lookup).fillna("")
+        coo_eu_col = np.where(is_eu_group, coo_eu_mapped, "")
+
+        target_coo_for_flag = pd.Series(
+            np.where(is_fab, coo_us_col, np.where(is_eu_group, coo_eu_col, "")),
+            index=df.index,
+            dtype="object",
+        )
+        flag_col = _compute_flag_series(df["CountryName"], target_coo_for_flag)
+
+        new_facility_col = np.where(
+            is_fab,
+            "Fabrication",
+            np.where(is_eu_group, "COO", ""),
+        )
+
+        key_pmcf = (
+            df["PartNumber"]
+            + df["CompanyName"]
+            + df["CountryName"]
+            + pd.Series(new_facility_col, index=df.index, dtype="object")
+        )
+
+        portal_sources_status = np.where(
+            key_pmcf.isin(portal_sources_keys), "Found", "Not Found"
+        )
+        parts_portal_status = np.where(
+            key_pmcf.isin(parts_portal_keys), "Found", "Not Found"
+        )
+
+        df["Key(P+M)"] = key_pm
+        df["CoO-US"] = coo_us_col
+        df["CoO-EU"] = coo_eu_col
+        df["Flag"] = flag_col
+        df["New_Facility"] = new_facility_col
+        df["Key[P+M+C+New Facility]"] = key_pmcf
+        df["Portal Sources Status"] = portal_sources_status
+        df["Parts Portal Status"] = parts_portal_status
+
+        keep_cnt = int((df["Flag"] == "Keep").sum())
+        del_cnt = int((df["Flag"] == "Delete").sum())
+        src_found_cnt = int((df["Portal Sources Status"] == "Found").sum())
+        prt_found_cnt = int((df["Parts Portal Status"] == "Found").sum())
+
+        sheets_stats.append(
+            SheetDoneStats(
+                sheet_name=sheet_name,
+                total_rows=len(df),
+                keep_count=keep_cnt,
+                delete_count=del_cnt,
+                portal_sources_found=src_found_cnt,
+                parts_portal_found=prt_found_cnt,
+            )
+        )
+        enriched_sheets.append((sheet_name, df))
+
+        log_fn(
+            f"  - Worksheet '{sheet_name}' ({len(df):,} rows): "
+            f"Keep={keep_cnt:,} | Delete={del_cnt:,} | "
+            f"Portal Sources Found={src_found_cnt:,} | Parts Portal Found={prt_found_cnt:,}"
+        )
+        progress_fn(0.40 + (0.40 * (idx / max(total_sheets, 1))))
+
+    done_output_path = p_data.parent / f"{p_data.stem}_Done.xlsx"
+    log_fn(f"Writing formatted _Done workbook (All Borders, Frozen Header, Filter): {done_output_path}")
+    write_done_multisheet_excel(
+        sheets_data=enriched_sheets,
+        output_path=str(done_output_path),
+        custom_header_styles=DONE_CUSTOM_HEADER_STYLES,
+    )
+    progress_fn(1.0)
+
+    return Task3Result(
+        sheets_stats=sheets_stats,
+        total_rows=sum(s.total_rows for s in sheets_stats),
+        total_keep=sum(s.keep_count for s in sheets_stats),
+        total_delete=sum(s.delete_count for s in sheets_stats),
+        total_portal_sources_found=sum(s.portal_sources_found for s in sheets_stats),
+        total_parts_portal_found=sum(s.parts_portal_found for s in sheets_stats),
+        updated_tariff_path=str(p_tariff),
+        done_output_path=str(done_output_path),
+    )
