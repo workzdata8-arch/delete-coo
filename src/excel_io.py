@@ -68,6 +68,61 @@ def _sanitize_sheet_name(name: str) -> str:
     return sanitized[:31]
 
 
+def write_portal_input_excel(
+    df: pd.DataFrame,
+    output_path: str,
+    styled_header: bool = False,
+) -> None:
+    target_path = Path(output_path)
+    os.makedirs(target_path.parent, exist_ok=True)
+
+    workbook = xlsxwriter.Workbook(
+        str(target_path),
+        {
+            "strings_to_urls": False,
+            "strings_to_formulas": False,
+            "strings_to_numbers": False,
+        },
+    )
+
+    try:
+        worksheet = workbook.add_worksheet("Sheet1")
+
+        header_format = None
+        if styled_header:
+            header_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 11,
+                    "bold": False,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#1F4E78",
+                }
+            )
+
+        columns = [str(col) for col in df.columns]
+        for col_idx, col_name in enumerate(columns):
+            if header_format is not None:
+                worksheet.write_string(0, col_idx, col_name, header_format)
+            else:
+                worksheet.write_string(0, col_idx, col_name)
+
+        for row_idx, row_values in enumerate(df.itertuples(index=False, name=None), start=1):
+            for col_idx, value in enumerate(row_values):
+                cell_str = "" if value is None else str(value)
+                worksheet.write_string(row_idx, col_idx, cell_str)
+
+        workbook.close()
+    except (FileCreateError, PermissionError) as exc:
+        raise LockedFileError(
+            f"Cannot write to '{target_path}'. Close the file if it is open in Excel and try again."
+        ) from exc
+    except Exception as exc:
+        raise ExcelProcessingError(
+            f"Failed while writing '{target_path}': {exc}"
+        ) from exc
+
+
 def write_formatted_excel(df: pd.DataFrame, output_path: str, sheet_name: str = "Sheet1") -> None:
     target_path = Path(output_path)
     os.makedirs(target_path.parent, exist_ok=True)

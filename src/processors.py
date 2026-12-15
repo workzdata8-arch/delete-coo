@@ -12,15 +12,18 @@ from excel_io import (
     read_all_sheets_as_strings,
     read_first_sheet_as_strings,
     write_formatted_excel,
+    write_portal_input_excel,
 )
 
 TASK1_REQUIRED_COLUMNS: List[str] = ["PartNumber", "CompanyName"]
 
-TASK1_OUTPUT_FILENAMES: List[str] = [
-    "Location Controller Parts Export By Part Man(Input).xlsx",
-    "Location Controller Portal Sources Export By Part Man (Input).xlsx",
-    "Location Controller Parts Portal Export By Part And Man (Input).xlsx",
+TASK1_OUTPUT_SPECS: List[Tuple[str, bool]] = [
+    ("Location Controller Parts Export By Part Man(Input).xlsx", True),
+    ("Location Controller Portal Sources Export By Part Man (Input).xlsx", False),
+    ("Location Controller Parts Portal Export By Part And Man (Input).xlsx", False),
 ]
+
+TASK1_OUTPUT_FILENAMES: List[str] = [name for name, _ in TASK1_OUTPUT_SPECS]
 
 ALLOWED_FACILITY_TYPES = {"Assembly", "Fabrication", "Factory", "IC Assembly"}
 
@@ -171,12 +174,16 @@ def run_task1_pipeline(
     log_fn(f"  - Output folder: {output_dir}")
 
     output_paths: List[str] = []
-    for idx, filename in enumerate(TASK1_OUTPUT_FILENAMES, start=1):
+    for idx, (filename, styled_header) in enumerate(TASK1_OUTPUT_SPECS, start=1):
         target_file = input_dir / filename
-        write_formatted_excel(deduped_df, str(target_file), sheet_name="Portal Input")
+        write_portal_input_excel(
+            deduped_df,
+            str(target_file),
+            styled_header=styled_header,
+        )
         output_paths.append(str(target_file))
-        log_fn(f"  [{idx}/3] Exported: {target_file}")
-        progress_fn(0.65 + (0.35 * (idx / len(TASK1_OUTPUT_FILENAMES))))
+        log_fn(f"  [{idx}/3] Exported (Sheet1 schema): {target_file}")
+        progress_fn(0.65 + (0.35 * (idx / len(TASK1_OUTPUT_SPECS))))
 
     return Task1Result(
         sheets_processed=sheets_processed,
