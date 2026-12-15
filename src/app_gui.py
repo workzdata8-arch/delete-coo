@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -13,7 +14,33 @@ from typing import Callable, Dict, List, Optional
 
 import customtkinter as ctk
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    class _BaseWindow(ctk.CTk, TkinterDnD.DnDWrapper):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.TkdndVersion = TkinterDnD._require(self)
+
+    DND_AVAILABLE = True
+except Exception:
+    DND_AVAILABLE = False
+
+    class _BaseWindow(ctk.CTk):  # type: ignore[no-redef]
+        pass
+
+
 from excel_io import ExcelProcessingError
+from file_classifier import (
+    ROLE_DISPLAY_NAMES,
+    ROLE_TASK1_DELETE_COO,
+    ROLE_TASK2_FILE1,
+    ROLE_TASK2_FILE2,
+    ROLE_TASK2_FILE3,
+    classify_excel_file,
+    get_downloads_directory,
+    scan_downloads_for_roles,
+)
 from processors import (
     TASK1_OUTPUT_FILENAMES,
     Task1Result,
@@ -32,12 +59,16 @@ PALETTE = {
     "sidebar_bg": ("#FFFFFF", "#111827"),
     "card_bg": ("#FFFFFF", "#162032"),
     "subcard_bg": ("#F8FAFC", "#1E293B"),
+    "dropzone_bg": ("#F8FAFC", "#0F172A"),
+    "dropzone_border": ("#93C5FD", "#3B82F6"),
     "border": ("#E2E8F0", "#263449"),
     "text_primary": ("#0F172A", "#F8FAFC"),
     "text_secondary": ("#475569", "#94A3B8"),
     "text_muted": ("#64748B", "#64748B"),
     "accent": ("#2563EB", "#3B82F6"),
     "accent_hover": ("#1D4ED8", "#2563EB"),
+    "smart_btn": ("#0F766E", "#0D9488"),
+    "smart_hover": ("#115E59", "#0F766E"),
     "nav_active_bg": ("#EFF6FF", "#1E3A5F"),
     "nav_active_text": ("#1D4ED8", "#93C5FD"),
     "nav_hover": ("#F1F5F9", "#1E293B"),
@@ -56,7 +87,19 @@ PALETTE = {
 }
 
 
-class DeleteCooApp(ctk.CTk):
+def parse_tkdnd_paths(raw_data: str) -> List[str]:
+    if not raw_data:
+        return []
+    tokens = re.findall(r"\{([^}]*)\}|(\S+)", raw_data)
+    paths: List[str] = []
+    for braced, plain in tokens:
+        candidate = (braced or plain).strip()
+        if candidate:
+            paths.append(candidate)
+    return paths
+
+
+class DeleteCooApp(_BaseWindow):
     def __init__(self) -> None:
         super().__init__()
 
@@ -64,8 +107,8 @@ class DeleteCooApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("Delete Coo Suite — Enterprise Excel Pipeline")
-        self.geometry("1120x780")
-        self.minsize(980, 700)
+        self.geometry("1160x820")
+        self.minsize(1020, 740)
         self.configure(fg_color=PALETTE["app_bg"])
 
         self._event_queue: queue.Queue[tuple] = queue.Queue()
@@ -93,7 +136,7 @@ class DeleteCooApp(ctk.CTk):
             "unique": ctk.StringVar(value="—"),
         }
         self._t2_kpi_vars: Dict[str, ctk.StringVar] = {
-            "file1": ctk.StringVar(value="—"),
+            "tariff": ctk.StringVar(value="—"),
             "file2": ctk.StringVar(value="—"),
             "file3": ctk.StringVar(value="—"),
             "filtered": ctk.StringVar(value="—"),
@@ -115,7 +158,7 @@ class DeleteCooApp(ctk.CTk):
     def _build_sidebar(self) -> None:
         sidebar = ctk.CTkFrame(
             self,
-            width=255,
+            width=260,
             corner_radius=0,
             fg_color=PALETTE["sidebar_bg"],
             border_width=1,
@@ -127,15 +170,14 @@ class DeleteCooApp(ctk.CTk):
         sidebar.grid_rowconfigure(4, weight=1)
 
         brand_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand_frame.grid(row=0, column=0, padx=20, pady=(24, 18), sticky="ew")
+        brand_frame.grid(row=0, column=0, padx=20, pady=(22, 16), sticky="ew")
 
-        badge = ctk.CTkLabel(
+        ctk.CTkLabel(
             brand_frame,
-            text="ENTERPRISE EDITION  •  v2.0",
+            text="ENTERPRISE EDITION  •  v3.0",
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=PALETTE["accent"],
-        )
-        badge.pack(anchor="w")
+        ).pack(anchor="w")
 
         ctk.CTkLabel(
             brand_frame,
@@ -152,7 +194,7 @@ class DeleteCooApp(ctk.CTk):
         ).pack(anchor="w", pady=(2, 0))
 
         ctk.CTkFrame(sidebar, height=1, fg_color=PALETTE["border"]).grid(
-            row=1, column=0, padx=20, pady=(0, 16), sticky="ew"
+            row=1, column=0, padx=20, pady=(0, 14), sticky="ew"
         )
 
         nav_section = ctk.CTkFrame(sidebar, fg_color="transparent")
@@ -179,7 +221,7 @@ class DeleteCooApp(ctk.CTk):
 
         self.nav_t2_btn = ctk.CTkButton(
             nav_section,
-            text="02   Portal Output Filtering",
+            text="02   Outputs & CoO Tariff",
             anchor="w",
             height=42,
             corner_radius=10,
@@ -195,7 +237,7 @@ class DeleteCooApp(ctk.CTk):
             border_width=1,
             border_color=PALETTE["border"],
         )
-        workspace_card.grid(row=3, column=0, padx=16, pady=(18, 0), sticky="ew")
+        workspace_card.grid(row=3, column=0, padx=16, pady=(16, 0), sticky="ew")
         workspace_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -210,7 +252,7 @@ class DeleteCooApp(ctk.CTk):
             textvariable=self._workspace_path_var,
             font=ctk.CTkFont(size=11),
             text_color=PALETTE["text_secondary"],
-            wraplength=195,
+            wraplength=200,
             justify="left",
         ).grid(row=1, column=0, padx=12, pady=(0, 8), sticky="w")
 
@@ -270,13 +312,13 @@ class DeleteCooApp(ctk.CTk):
 
     def _build_main_area(self) -> None:
         main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=0, column=1, padx=22, pady=18, sticky="nsew")
+        main.grid(row=0, column=1, padx=22, pady=16, sticky="nsew")
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=0)
         main.grid_rowconfigure(2, weight=1)
 
         top_bar = ctk.CTkFrame(main, fg_color="transparent")
-        top_bar.grid(row=0, column=0, pady=(0, 14), sticky="ew")
+        top_bar.grid(row=0, column=0, pady=(0, 12), sticky="ew")
         top_bar.grid_columnconfigure(0, weight=1)
 
         title_col = ctk.CTkFrame(top_bar, fg_color="transparent")
@@ -334,17 +376,17 @@ class DeleteCooApp(ctk.CTk):
             border_width=1,
             border_color=PALETTE["border"],
         )
-        console_card.grid(row=2, column=0, pady=(14, 0), sticky="nsew")
+        console_card.grid(row=2, column=0, pady=(12, 0), sticky="nsew")
         console_card.grid_columnconfigure(0, weight=1)
         console_card.grid_rowconfigure(2, weight=1)
 
         console_hdr = ctk.CTkFrame(console_card, fg_color="transparent")
-        console_hdr.grid(row=0, column=0, padx=16, pady=(12, 6), sticky="ew")
+        console_hdr.grid(row=0, column=0, padx=16, pady=(10, 6), sticky="ew")
         console_hdr.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             console_hdr,
-            text="EXECUTION LOG & AUDIT TRAIL",
+            text="EXECUTION LOG & SCHEMA AUDIT TRAIL",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=PALETTE["text_muted"],
         ).grid(row=0, column=0, sticky="w")
@@ -377,7 +419,7 @@ class DeleteCooApp(ctk.CTk):
             progress_color=PALETTE["accent"],
             fg_color=PALETTE["subcard_bg"],
         )
-        self.progress_bar.grid(row=1, column=0, padx=16, pady=(0, 10), sticky="ew")
+        self.progress_bar.grid(row=1, column=0, padx=16, pady=(0, 8), sticky="ew")
         self.progress_bar.set(0.0)
 
         self.log_textbox = ctk.CTkTextbox(
@@ -391,7 +433,16 @@ class DeleteCooApp(ctk.CTk):
             wrap="word",
             state="disabled",
         )
-        self.log_textbox.grid(row=2, column=0, padx=16, pady=(0, 14), sticky="nsew")
+        self.log_textbox.grid(row=2, column=0, padx=16, pady=(0, 12), sticky="nsew")
+
+    def _register_drop_target(self, widget, handler: Callable[[List[str]], None]) -> None:
+        if not DND_AVAILABLE:
+            return
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", lambda event: handler(parse_tkdnd_paths(event.data)))
+        except Exception:
+            pass
 
     def _create_kpi_strip(
         self,
@@ -416,14 +467,14 @@ class DeleteCooApp(ctk.CTk):
                 text=label.upper(),
                 font=ctk.CTkFont(size=10, weight="bold"),
                 text_color=PALETTE["text_muted"],
-            ).pack(anchor="w", padx=14, pady=(10, 2))
+            ).pack(anchor="w", padx=14, pady=(8, 2))
 
             ctk.CTkLabel(
                 card,
                 textvariable=var,
-                font=ctk.CTkFont(size=20, weight="bold"),
+                font=ctk.CTkFont(size=19, weight="bold"),
                 text_color=PALETTE["text_primary"],
-            ).pack(anchor="w", padx=14, pady=(0, 10))
+            ).pack(anchor="w", padx=14, pady=(0, 8))
         return strip
 
     def _create_task1_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
@@ -439,7 +490,7 @@ class DeleteCooApp(ctk.CTk):
                 ("Final Unique Rows", self._t1_kpi_vars["unique"]),
             ],
         )
-        kpi_strip.grid(row=0, column=0, pady=(0, 12), sticky="ew")
+        kpi_strip.grid(row=0, column=0, pady=(0, 10), sticky="ew")
 
         card = ctk.CTkFrame(
             page,
@@ -451,35 +502,60 @@ class DeleteCooApp(ctk.CTk):
         card.grid(row=1, column=0, sticky="ew")
         card.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(
+        drop_zone = ctk.CTkFrame(
             card,
-            text="SOURCE WORKBOOK  (DELETE COO)",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=PALETTE["text_muted"],
-        ).grid(row=0, column=0, padx=18, pady=(16, 6), sticky="w")
+            corner_radius=10,
+            fg_color=PALETTE["dropzone_bg"],
+            border_width=1,
+            border_color=PALETTE["dropzone_border"],
+        )
+        drop_zone.grid(row=0, column=0, padx=18, pady=(14, 10), sticky="ew")
+        drop_zone.grid_columnconfigure(0, weight=1)
+
+        dnd_hint = (
+            "Drag & Drop 'Delete Coo' Excel file here — or click Browse / Auto-Detect"
+            if DND_AVAILABLE
+            else "Select 'Delete Coo' Excel file via Browse or Auto-Detect"
+        )
+        ctk.CTkLabel(
+            drop_zone,
+            text=dnd_hint,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=PALETTE["accent"],
+        ).grid(row=0, column=0, padx=14, pady=(10, 2), sticky="w")
+
+        ctk.CTkLabel(
+            drop_zone,
+            text="Schema Guard automatically verifies 'PartNumber' and 'CompanyName' across all worksheets.",
+            font=ctk.CTkFont(size=11),
+            text_color=PALETTE["text_secondary"],
+        ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+
+        self._register_drop_target(drop_zone, self._handle_task1_drop)
 
         picker_row = ctk.CTkFrame(card, fg_color="transparent")
-        picker_row.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="ew")
+        picker_row.grid(row=1, column=0, padx=18, pady=(0, 10), sticky="ew")
         picker_row.grid_columnconfigure(0, weight=1)
 
         entry = ctk.CTkEntry(
             picker_row,
             textvariable=self._delete_coo_var,
-            placeholder_text="Select Delete Coo Excel workbook (.xlsx / .xlsb / .xls)...",
-            height=38,
+            placeholder_text="Delete Coo workbook path (.xlsx / .xlsb / .xls)...",
+            height=36,
             corner_radius=8,
             fg_color=PALETTE["subcard_bg"],
             border_color=PALETTE["border"],
             text_color=PALETTE["text_primary"],
             state="readonly",
         )
-        entry.grid(row=0, column=0, padx=(0, 10), sticky="ew")
+        entry.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        self._register_drop_target(entry, self._handle_task1_drop)
 
         self.t1_browse_btn = ctk.CTkButton(
             picker_row,
             text="Browse File",
-            width=120,
-            height=38,
+            width=110,
+            height=36,
             corner_radius=8,
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color=PALETTE["secondary_btn"],
@@ -487,8 +563,22 @@ class DeleteCooApp(ctk.CTk):
             text_color=PALETTE["text_primary"],
             command=self._browse_delete_coo,
         )
-        self.t1_browse_btn.grid(row=0, column=1)
+        self.t1_browse_btn.grid(row=0, column=1, padx=(0, 8))
         self._all_action_buttons.append(self.t1_browse_btn)
+
+        self.t1_auto_btn = ctk.CTkButton(
+            picker_row,
+            text="Auto-Detect Downloads",
+            width=165,
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=PALETTE["smart_btn"],
+            hover_color=PALETTE["smart_hover"],
+            command=self._auto_detect_task1,
+        )
+        self.t1_auto_btn.grid(row=0, column=2)
+        self._all_action_buttons.append(self.t1_auto_btn)
 
         info_box = ctk.CTkFrame(
             card,
@@ -497,29 +587,29 @@ class DeleteCooApp(ctk.CTk):
             border_width=1,
             border_color=PALETTE["border"],
         )
-        info_box.grid(row=2, column=0, padx=18, pady=(0, 14), sticky="ew")
+        info_box.grid(row=2, column=0, padx=18, pady=(0, 12), sticky="ew")
 
         files_preview = "\n".join(f"  •  {name}" for name in TASK1_OUTPUT_FILENAMES)
         info_text = (
-            "Creates  Portals/Input  &  Portals/Output  in the same directory as your source workbook.\n"
-            f"Generates 3 deduplicated Portal Input files inside  Portals/Input:\n{files_preview}"
+            "Exports 3 Sheet1-schema Portal Input files into  Portals/Input  and initializes  Portals/Output:\n"
+            f"{files_preview}"
         )
         ctk.CTkLabel(
             info_box,
             text=info_text,
             justify="left",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
             text_color=PALETTE["text_secondary"],
-        ).pack(anchor="w", padx=14, pady=10)
+        ).pack(anchor="w", padx=14, pady=8)
 
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.grid(row=3, column=0, padx=18, pady=(0, 16), sticky="ew")
+        btn_row.grid(row=3, column=0, padx=18, pady=(0, 14), sticky="ew")
 
         self.t1_run_btn = ctk.CTkButton(
             btn_row,
             text="Run Task 1  —  Generate Portal Inputs",
             font=ctk.CTkFont(size=13, weight="bold"),
-            height=40,
+            height=38,
             width=285,
             corner_radius=8,
             fg_color=PALETTE["accent"],
@@ -532,8 +622,8 @@ class DeleteCooApp(ctk.CTk):
         self.t1_open_btn = ctk.CTkButton(
             btn_row,
             text="Open Portals / Input",
-            height=40,
-            width=175,
+            height=38,
+            width=170,
             corner_radius=8,
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color=PALETTE["secondary_btn"],
@@ -553,13 +643,13 @@ class DeleteCooApp(ctk.CTk):
         kpi_strip = self._create_kpi_strip(
             page,
             [
-                ("File 1 Verified Rows", self._t2_kpi_vars["file1"]),
+                ("CoO Tariff Unique Parts", self._t2_kpi_vars["tariff"]),
                 ("File 2 Final Rows", self._t2_kpi_vars["file2"]),
                 ("File 3 Final Rows", self._t2_kpi_vars["file3"]),
                 ("Total Rows Filtered", self._t2_kpi_vars["filtered"]),
             ],
         )
-        kpi_strip.grid(row=0, column=0, pady=(0, 12), sticky="ew")
+        kpi_strip.grid(row=0, column=0, pady=(0, 10), sticky="ew")
 
         card = ctk.CTkFrame(
             page,
@@ -571,33 +661,80 @@ class DeleteCooApp(ctk.CTk):
         card.grid(row=1, column=0, sticky="ew")
         card.grid_columnconfigure(0, weight=1)
 
+        drop_zone = ctk.CTkFrame(
+            card,
+            corner_radius=10,
+            fg_color=PALETTE["dropzone_bg"],
+            border_width=1,
+            border_color=PALETTE["dropzone_border"],
+        )
+        drop_zone.grid(row=0, column=0, padx=18, pady=(12, 8), sticky="ew")
+        drop_zone.grid_columnconfigure(0, weight=1)
+
+        dnd_title = (
+            "Smart Drop Zone — Drag & Drop 1, 2, or all 3 Portal Output files here at once"
+            if DND_AVAILABLE
+            else "Smart Schema Auto-Routing — Auto-Detect from Downloads or Browse below"
+        )
+        ctk.CTkLabel(
+            drop_zone,
+            text=dnd_title,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=PALETTE["accent"],
+        ).grid(row=0, column=0, padx=14, pady=(8, 2), sticky="w")
+
+        ctk.CTkLabel(
+            drop_zone,
+            text="Files are auto-classified by column schema (even with portal GUID filenames) & routed to their exact slot.",
+            font=ctk.CTkFont(size=11),
+            text_color=PALETTE["text_secondary"],
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="w")
+
+        self.t2_auto_btn = ctk.CTkButton(
+            drop_zone,
+            text="Auto-Fetch from Downloads",
+            width=195,
+            height=34,
+            corner_radius=8,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=PALETTE["smart_btn"],
+            hover_color=PALETTE["smart_hover"],
+            command=self._auto_detect_task2,
+        )
+        self.t2_auto_btn.grid(row=0, column=1, rowspan=2, padx=14, pady=8, sticky="e")
+        self._all_action_buttons.append(self.t2_auto_btn)
+
+        self._register_drop_target(drop_zone, self._handle_task2_drop)
+
         selectors = [
             (
-                "FILE 1  •  Location Controller Parts Export By Part Man(Output)",
+                "FILE 1  •  Parts Export By Part Man (Output)  →  Generates CoO Tariff.xlsx (Partlocations)",
                 self._file1_var,
-                "Select File 1 (Validated & kept untouched)...",
+                ROLE_TASK2_FILE1,
+                "Select or drop File 1 (32-column Parts Export Output)...",
             ),
             (
-                "FILE 2  •  Location Controller Portal Sources Export By Part Man (Output)",
+                "FILE 2  •  Portal Sources Export By Part Man (Output)  →  Filters & Key[P+M+C+New Facility]",
                 self._file2_var,
-                "Select File 2 (Filtered + New Facility & Key added)...",
+                ROLE_TASK2_FILE2,
+                "Select or drop File 2 (Portal Sources Output)...",
             ),
             (
-                "FILE 3  •  Location Controller Parts Portal Export By Part And Man (Output)",
+                "FILE 3  •  Parts Portal Export By Part And Man (Output)  →  Filters & Key[P+M+C+New Facility]",
                 self._file3_var,
-                "Select File 3 (Filtered + New Facility & Key added)...",
+                ROLE_TASK2_FILE3,
+                "Select or drop File 3 (Parts Portal Output)...",
             ),
         ]
 
-        for idx, (label_text, var, placeholder) in enumerate(selectors):
-            row_base = idx * 2
-            top_pad = 14 if idx == 0 else 8
+        for idx, (label_text, var, expected_role, placeholder) in enumerate(selectors):
+            row_base = (idx * 2) + 1
             ctk.CTkLabel(
                 card,
                 text=label_text,
                 font=ctk.CTkFont(size=11, weight="bold"),
                 text_color=PALETTE["text_muted"],
-            ).grid(row=row_base, column=0, padx=18, pady=(top_pad, 4), sticky="w")
+            ).grid(row=row_base, column=0, padx=18, pady=(6, 3), sticky="w")
 
             row_frame = ctk.CTkFrame(card, fg_color="transparent")
             row_frame.grid(row=row_base + 1, column=0, padx=18, pady=(0, 2), sticky="ew")
@@ -607,38 +744,39 @@ class DeleteCooApp(ctk.CTk):
                 row_frame,
                 textvariable=var,
                 placeholder_text=placeholder,
-                height=34,
+                height=32,
                 corner_radius=8,
                 fg_color=PALETTE["subcard_bg"],
                 border_color=PALETTE["border"],
                 text_color=PALETTE["text_primary"],
                 state="readonly",
             )
-            entry.grid(row=0, column=0, padx=(0, 10), sticky="ew")
+            entry.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+            self._register_drop_target(entry, self._handle_task2_drop)
 
             btn = ctk.CTkButton(
                 row_frame,
                 text="Browse",
-                width=110,
-                height=34,
+                width=100,
+                height=32,
                 corner_radius=8,
                 font=ctk.CTkFont(size=12, weight="bold"),
                 fg_color=PALETTE["secondary_btn"],
                 hover_color=PALETTE["secondary_hover"],
                 text_color=PALETTE["text_primary"],
-                command=lambda v=var, t=label_text: self._browse_file(v, t),
+                command=lambda r=expected_role, t=label_text: self._browse_task2_slot(r, t),
             )
             btn.grid(row=0, column=1)
             self._all_action_buttons.append(btn)
 
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.grid(row=6, column=0, padx=18, pady=(14, 16), sticky="ew")
+        btn_row.grid(row=7, column=0, padx=18, pady=(12, 14), sticky="ew")
 
         self.t2_run_btn = ctk.CTkButton(
             btn_row,
-            text="Run Task 2  —  Filter & Export to Portals/Output",
+            text="Run Task 2  —  Process Outputs & CoO Tariff",
             font=ctk.CTkFont(size=13, weight="bold"),
-            height=40,
+            height=38,
             width=335,
             corner_radius=8,
             fg_color=PALETTE["accent"],
@@ -651,7 +789,7 @@ class DeleteCooApp(ctk.CTk):
         self.t2_open_btn = ctk.CTkButton(
             btn_row,
             text="Open Portals / Output",
-            height=40,
+            height=38,
             width=185,
             corner_radius=8,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -688,9 +826,9 @@ class DeleteCooApp(ctk.CTk):
             )
         else:
             self.task2_page.grid(row=0, column=0, sticky="ew")
-            self.page_title_lbl.configure(text="Task 2: Portal Output Filtering & Keys")
+            self.page_title_lbl.configure(text="Task 2: Portal Outputs & CoO Tariff")
             self.page_subtitle_lbl.configure(
-                text="Validate outputs, apply facility/status filters, generate composite keys, and export to Portals/Output"
+                text="Generate CoO Tariff (Partlocations) from File 1 and filter/enrich Files 2 & 3 into Portals/Output"
             )
             self.nav_t2_btn.configure(
                 fg_color=PALETTE["nav_active_bg"],
@@ -717,23 +855,154 @@ class DeleteCooApp(ctk.CTk):
         bg, fg = colors.get(state, colors["ready"])
         self.status_badge.configure(fg_color=bg, text_color=fg)
 
+    def _assign_task1_file(self, file_path: str) -> bool:
+        info = classify_excel_file(file_path)
+        if info.role != ROLE_TASK1_DELETE_COO:
+            self._append_log(f"REJECTED for Task 1: {Path(file_path).name} -> {info.role_label} ({info.reason})")
+            messagebox.showerror(
+                "Wrong File Schema for Task 1",
+                f"The selected file does not match a 'Delete Coo' workbook.\n\n"
+                f"Detected Type: {info.role_label}\n"
+                f"Details: {info.reason}",
+            )
+            return False
+
+        self._delete_coo_var.set(info.path)
+        portals_preview = Path(info.path).parent / "Portals"
+        self._workspace_path_var.set(str(portals_preview))
+        self._append_log(f"Loaded Task 1 Source: {Path(info.path).name} ({info.reason})")
+        return True
+
     def _browse_delete_coo(self) -> None:
         selected = filedialog.askopenfilename(
             title="Select Delete Coo Workbook",
             filetypes=EXCEL_FILETYPES,
         )
         if selected:
-            self._delete_coo_var.set(selected)
-            portals_preview = Path(selected).resolve().parent / "Portals"
-            self._workspace_path_var.set(str(portals_preview))
+            self._assign_task1_file(selected)
 
-    def _browse_file(self, target_var: ctk.StringVar, dialog_title: str) -> None:
+    def _handle_task1_drop(self, paths: List[str]) -> None:
+        if self._is_running or not paths:
+            return
+        self._assign_task1_file(paths[0])
+
+    def _auto_detect_task1(self) -> None:
+        if self._is_running:
+            return
+        downloads = get_downloads_directory()
+        self._append_log(f"Scanning Downloads for Delete Coo workbook: {downloads}")
+        found = scan_downloads_for_roles([ROLE_TASK1_DELETE_COO], downloads)
+        match = found.get(ROLE_TASK1_DELETE_COO)
+        if not match:
+            self._append_log("No matching 'Delete Coo' workbook found in Downloads.")
+            messagebox.showinfo(
+                "Not Found in Downloads",
+                f"No valid 'Delete Coo' Excel workbook was found in:\n{downloads}",
+            )
+            return
+        self._assign_task1_file(match.path)
+
+    def _assign_task2_files(
+        self,
+        paths: List[str],
+        strict_expected_role: Optional[str] = None,
+    ) -> None:
+        slot_vars = {
+            ROLE_TASK2_FILE1: self._file1_var,
+            ROLE_TASK2_FILE2: self._file2_var,
+            ROLE_TASK2_FILE3: self._file3_var,
+        }
+
+        routed: List[str] = []
+        rejected: List[str] = []
+
+        for raw_path in paths:
+            info = classify_excel_file(raw_path)
+            fname = Path(raw_path).name
+
+            if strict_expected_role and info.role != strict_expected_role:
+                rejected.append(
+                    f"• {fname}: Expected {ROLE_DISPLAY_NAMES[strict_expected_role]}, "
+                    f"but detected {info.role_label}."
+                )
+                self._append_log(
+                    f"SCHEMA MISMATCH: {fname} rejected for {ROLE_DISPLAY_NAMES[strict_expected_role]} "
+                    f"(detected {info.role_label})."
+                )
+                continue
+
+            if info.role in slot_vars:
+                slot_vars[info.role].set(info.path)
+                routed.append(f"• {ROLE_DISPLAY_NAMES[info.role]} <- {fname}")
+                self._append_log(f"Routed {fname} -> {ROLE_DISPLAY_NAMES[info.role]}")
+            else:
+                rejected.append(f"• {fname}: {info.role_label} ({info.reason})")
+                self._append_log(f"REJECTED {fname}: {info.reason}")
+
+        if rejected:
+            messagebox.showwarning(
+                "Schema Validation Warning",
+                "Some files were blocked to prevent wrong-file errors:\n\n"
+                + "\n".join(rejected)
+                + (
+                    "\n\nSuccessfully routed:\n" + "\n".join(routed)
+                    if routed
+                    else ""
+                ),
+            )
+
+    def _browse_task2_slot(self, expected_role: str, dialog_title: str) -> None:
         selected = filedialog.askopenfilename(
             title=dialog_title,
             filetypes=EXCEL_FILETYPES,
         )
         if selected:
-            target_var.set(selected)
+            self._assign_task2_files([selected], strict_expected_role=expected_role)
+
+    def _handle_task2_drop(self, paths: List[str]) -> None:
+        if self._is_running or not paths:
+            return
+        self._assign_task2_files(paths, strict_expected_role=None)
+
+    def _auto_detect_task2(self) -> None:
+        if self._is_running:
+            return
+        downloads = get_downloads_directory()
+        self._append_log(f"Scanning Downloads for Portal Output files: {downloads}")
+        target_roles = [ROLE_TASK2_FILE1, ROLE_TASK2_FILE2, ROLE_TASK2_FILE3]
+        found = scan_downloads_for_roles(target_roles, downloads)
+
+        slot_vars = {
+            ROLE_TASK2_FILE1: self._file1_var,
+            ROLE_TASK2_FILE2: self._file2_var,
+            ROLE_TASK2_FILE3: self._file3_var,
+        }
+
+        matched_lines: List[str] = []
+        missing_lines: List[str] = []
+
+        for role in target_roles:
+            if role in found:
+                item = found[role]
+                slot_vars[role].set(item.path)
+                fname = Path(item.path).name
+                matched_lines.append(f"✓ {ROLE_DISPLAY_NAMES[role]}:\n    {fname}")
+                self._append_log(f"Auto-matched {ROLE_DISPLAY_NAMES[role]} -> {fname}")
+            else:
+                missing_lines.append(f"✗ {ROLE_DISPLAY_NAMES[role]} (not found in Downloads)")
+                self._append_log(f"Missing in Downloads: {ROLE_DISPLAY_NAMES[role]}")
+
+        if not matched_lines:
+            messagebox.showinfo(
+                "No Portal Outputs Found",
+                f"No matching Portal Output Excel files were found in:\n{downloads}",
+            )
+            return
+
+        summary_msg = "Auto-matched newest files from Downloads:\n\n" + "\n".join(matched_lines)
+        if missing_lines:
+            summary_msg += "\n\nNot found:\n" + "\n".join(missing_lines)
+        messagebox.showinfo("Downloads Auto-Fetch Complete", summary_msg)
 
     def _reset_workspace(self) -> None:
         if self._is_running:
@@ -802,7 +1071,7 @@ class DeleteCooApp(ctk.CTk):
         if not source_path:
             messagebox.showwarning(
                 "Missing Input File",
-                "Please select the 'Delete Coo' Excel workbook before running Task 1.",
+                "Please select, drop, or auto-detect the 'Delete Coo' Excel workbook first.",
             )
             return
 
@@ -828,22 +1097,40 @@ class DeleteCooApp(ctk.CTk):
         f3 = self._file3_var.get().strip()
         base_source = self._delete_coo_var.get().strip() or None
 
-        if not f1 or not f2 or not f3:
+        selected_count = sum(bool(x) for x in (f1, f2, f3))
+        if selected_count == 0:
             messagebox.showwarning(
                 "Missing Input Files",
-                "Please select all three Portal Output Excel files before running Task 2.",
+                "Please select, drop, or auto-fetch at least one Portal Output file.",
             )
             return
 
+        if selected_count < 3:
+            missing_names = []
+            if not f1:
+                missing_names.append("• File 1 (CoO Tariff)")
+            if not f2:
+                missing_names.append("• File 2 (Portal Sources)")
+            if not f3:
+                missing_names.append("• File 3 (Parts Portal)")
+            proceed = messagebox.askyesno(
+                "Partial File Selection",
+                "The following files are not selected:\n"
+                + "\n".join(missing_names)
+                + "\n\nDo you want to proceed with only the selected file(s)?",
+            )
+            if not proceed:
+                return
+
         self._append_log("=" * 72)
-        self._append_log("Starting Task 2: Portal Output Filtering & Key Generation...")
+        self._append_log("Starting Task 2: Portal Outputs & CoO Tariff Processing...")
 
         def worker() -> None:
             try:
                 result = run_task2_pipeline(
-                    file1_path=f1,
-                    file2_path=f2,
-                    file3_path=f3,
+                    file1_path=f1 or None,
+                    file2_path=f2 or None,
+                    file3_path=f3 or None,
                     log_fn=lambda msg: self._event_queue.put(("log", msg)),
                     progress_fn=lambda val: self._event_queue.put(("progress", val)),
                     base_source_path=base_source,
@@ -913,25 +1200,48 @@ class DeleteCooApp(ctk.CTk):
                     self.open_root_btn.configure(state="normal")
                     self.t2_open_btn.configure(state="normal")
 
-                    total_filtered = (
-                        (result2.file2_stats.initial_rows - result2.file2_stats.final_rows)
-                        + (result2.file3_stats.initial_rows - result2.file3_stats.final_rows)
-                    )
-                    self._t2_kpi_vars["file1"].set(f"{result2.file1_rows:,}")
-                    self._t2_kpi_vars["file2"].set(f"{result2.file2_stats.final_rows:,}")
-                    self._t2_kpi_vars["file3"].set(f"{result2.file3_stats.final_rows:,}")
+                    total_filtered = 0
+                    summary_lines: List[str] = []
+
+                    if result2.coo_tariff_stats is not None:
+                        ts = result2.coo_tariff_stats
+                        self._t2_kpi_vars["tariff"].set(f"{ts.final_unique_parts:,}")
+                        total_filtered += ts.initial_rows - ts.final_unique_parts
+                        summary_lines.append(
+                            f"• CoO Tariff.xlsx (Partlocations): {ts.final_unique_parts:,} unique Part/Company rows "
+                            f"(from {ts.initial_rows:,})"
+                        )
+                    else:
+                        self._t2_kpi_vars["tariff"].set("Skipped")
+
+                    if result2.file2_stats is not None:
+                        s2 = result2.file2_stats
+                        self._t2_kpi_vars["file2"].set(f"{s2.final_rows:,}")
+                        total_filtered += s2.initial_rows - s2.final_rows
+                        summary_lines.append(
+                            f"• File 2 Final Rows: {s2.final_rows:,} (from {s2.initial_rows:,})"
+                        )
+                    else:
+                        self._t2_kpi_vars["file2"].set("Skipped")
+
+                    if result2.file3_stats is not None:
+                        s3 = result2.file3_stats
+                        self._t2_kpi_vars["file3"].set(f"{s3.final_rows:,}")
+                        total_filtered += s3.initial_rows - s3.final_rows
+                        summary_lines.append(
+                            f"• File 3 Final Rows: {s3.final_rows:,} (from {s3.initial_rows:,})"
+                        )
+                    else:
+                        self._t2_kpi_vars["file3"].set("Skipped")
+
                     self._t2_kpi_vars["filtered"].set(f"{total_filtered:,}")
 
                     self._append_log(f"Task 2 finished in {elapsed:.2f}s.")
                     messagebox.showinfo(
                         "Task 2 Complete",
-                        f"Portal output processing completed in {elapsed:.2f}s.\n\n"
-                        f"File 1 ({result2.file1_name}): {result2.file1_rows:,} rows verified (untouched)\n"
-                        f"File 2 Final Rows: {result2.file2_stats.final_rows:,} "
-                        f"(from {result2.file2_stats.initial_rows:,})\n"
-                        f"File 3 Final Rows: {result2.file3_stats.final_rows:,} "
-                        f"(from {result2.file3_stats.initial_rows:,})\n\n"
-                        f"Saved inside Portals/Output:\n{result2.output_dir}",
+                        f"Completed in {elapsed:.2f}s:\n\n"
+                        + "\n".join(summary_lines)
+                        + f"\n\nSaved inside Portals/Output:\n{result2.output_dir}",
                     )
 
                 elif event_type == "error":

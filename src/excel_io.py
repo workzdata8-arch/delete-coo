@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import pandas as pd
 import xlsxwriter
@@ -22,20 +22,46 @@ class LockedFileError(ExcelProcessingError):
     """Raised when an output workbook is open or locked by another process."""
 
 
+def _read_excel_compat(path: Path, sheet_name=None, nrows: int | None = None):
+    kwargs = {
+        "sheet_name": sheet_name,
+        "dtype": str,
+        "keep_default_na": False,
+        "na_filter": False,
+    }
+    if nrows is not None:
+        kwargs["nrows"] = nrows
+    try:
+        return pd.read_excel(path, engine="calamine", **kwargs)
+    except ValueError:
+        return pd.read_excel(path, **kwargs)
+
+
+def inspect_workbook_headers(file_path: str) -> Dict[str, List[str]]:
+    path = Path(file_path)
+    if not path.is_file():
+        raise ExcelProcessingError(f"Input file not found: {file_path}")
+
+    try:
+        raw_sheets = _read_excel_compat(path, sheet_name=None, nrows=0)
+    except Exception as exc:
+        raise ExcelProcessingError(
+            f"Unable to inspect workbook '{path.name}': {exc}"
+        ) from exc
+
+    return {
+        str(sheet_name): [str(col) for col in df.columns]
+        for sheet_name, df in raw_sheets.items()
+    }
+
+
 def read_all_sheets_as_strings(file_path: str) -> Dict[str, pd.DataFrame]:
     path = Path(file_path)
     if not path.is_file():
         raise ExcelProcessingError(f"Input file not found: {file_path}")
 
     try:
-        raw_sheets = pd.read_excel(
-            path,
-            sheet_name=None,
-            engine="calamine",
-            dtype=str,
-            keep_default_na=False,
-            na_filter=False,
-        )
+        raw_sheets = _read_excel_compat(path, sheet_name=None)
     except Exception as exc:
         raise ExcelProcessingError(
             f"Unable to read workbook '{path.name}'. Ensure it is a valid, uncorrupted Excel file.\nDetails: {exc}"

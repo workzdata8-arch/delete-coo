@@ -27,6 +27,17 @@ TASK1_OUTPUT_FILENAMES: List[str] = [name for name, _ in TASK1_OUTPUT_SPECS]
 
 ALLOWED_FACILITY_TYPES = {"Assembly", "Fabrication", "Factory", "IC Assembly"}
 
+FILE1_REQUIRED_COLUMNS: List[str] = [
+    "PartNumber",
+    "CompanyName",
+    "Country",
+    "FacilityType",
+    "SiteLevel",
+    "IsLatest",
+    "IsDeleted",
+    "TrustLevel",
+]
+
 FILE2_REQUIRED_COLUMNS: List[str] = [
     "CountryName",
     "Facility Type",
@@ -60,6 +71,18 @@ class Task1Result:
 
 
 @dataclass
+class CooTariffStats:
+    source_name: str
+    initial_rows: int
+    after_filter_rows: int
+    after_trust_rank_rows: int
+    final_unique_parts: int
+    coo_us_populated: int
+    coo_eu_populated: int
+    output_path: str
+
+
+@dataclass
 class FilterStats:
     file_label: str
     source_name: str
@@ -74,10 +97,9 @@ class FilterStats:
 
 @dataclass
 class Task2Result:
-    file1_name: str
-    file1_rows: int
-    file2_stats: FilterStats
-    file3_stats: FilterStats
+    coo_tariff_stats: Optional[CooTariffStats]
+    file2_stats: Optional[FilterStats]
+    file3_stats: Optional[FilterStats]
     portals_root_dir: str
     output_dir: str
 
@@ -198,6 +220,96 @@ def run_task1_pipeline(
     )
 
 
+def generate_coo_tariff_df(
+    df: pd.DataFrame,
+    source_name: str,
+    output_path: str,
+) -> Tuple[pd.DataFrame, CooTariffStats]:
+    initial_rows = len(df)
+
+    mask = (
+        (df["IsDeleted"].str.strip() == "No")
+        & (df["IsLatest"].str.strip() == "Latest")
+        & (df["FacilityType"].str.strip().isin(ALLOWED_FACILITY_TYPES))
+        & (df["SiteLevel"].str.strip() != "Manufacturer Level")
+        & (df["Country"].str.strip() != "")
+    )
+
+    filtered = df.loc[
+        mask, ["PartNumber", "CompanyName", "Country", "FacilityType", "TrustLevel"]
+    ].copy()
+    filtered["FacilityType"] = filtered["FacilityType"].str.strip()
+    filtered["TrustLevel"] = filtered["TrustLevel"].str.strip()
+    filtered = filtered.drop_duplicates()
+    after_filter_rows = len(filtered)
+
+    if filtered.empty:
+        empty_result = pd.DataFrame(columns=["PartNumber", "CompanyName", "CoO-US", "CoO-EU"])
+        stats = CooTariffStats(
+            source_name=source_name,
+            initial_rows=initial_rows,
+            after_filter_rows=0,
+            after_trust_rank_rows=0,
+            final_unique_parts=0,
+            coo_us_populated=0,
+            coo_eu_populated=0,
+            output_path=output_path,
+        )
+        return empty_result, stats
+
+    rank_map = {
+        "Data on Part Level": 1,
+        "One of Multiple Sites": 2,
+    }
+    filtered["_rank"] = filtered["TrustLevel"].map(rank_map).fillna(3).astype(int)
+    min_rank = filtered.groupby(["PartNumber", "CompanyName", "FacilityType"])["_rank"].transform("min")
+    ranked = filtered[filtered["_rank"] == min_rank][
+        ["PartNumber", "CompanyName", "FacilityType", "Country"]
+    ].drop_duplicates()
+    after_trust_rank_rows = len(ranked)
+
+    coo_us_src = ranked[ranked["FacilityType"] != "IC Assembly"][
+        ["PartNumber", "CompanyName", "Country"]
+    ].drop_duplicates()
+    coo_eu_src = ranked[ranked["FacilityType"] != "Fabrication"][
+        ["PartNumber", "CompanyName", "Country"]
+    ].drop_duplicates()
+
+    coo_us_grp = (
+        coo_us_src.sort_values("Country")
+        .groupby(["PartNumber", "CompanyName"], sort=False)["Country"]
+        .agg(",".join)
+        .rename("CoO-US")
+    )
+
+    coo_eu_grp = (
+        coo_eu_src.sort_values("Country")
+        .groupby(["PartNumber", "CompanyName"], sort=False)["Country"]
+        .agg(",".join)
+        .rename("CoO-EU")
+    )
+
+    base_pairs = ranked[["PartNumber", "CompanyName"]].drop_duplicates()
+    merged = (
+        base_pairs.merge(coo_us_grp, on=["PartNumber", "CompanyName"], how="left")
+        .merge(coo_eu_grp, on=["PartNumber", "CompanyName"], how="left")
+        .fillna("")
+    )
+    merged = merged[["PartNumber", "CompanyName", "CoO-US", "CoO-EU"]].reset_index(drop=True)
+
+    stats = CooTariffStats(
+        source_name=source_name,
+        initial_rows=initial_rows,
+        after_filter_rows=after_filter_rows,
+        after_trust_rank_rows=after_trust_rank_rows,
+        final_unique_parts=len(merged),
+        coo_us_populated=int((merged["CoO-US"] != "").sum()),
+        coo_eu_populated=int((merged["CoO-EU"] != "").sum()),
+        output_path=output_path,
+    )
+    return merged, stats
+
+
 def _filter_and_enrich_portal_df(
     df: pd.DataFrame,
     country_col: str,
@@ -254,81 +366,112 @@ def _filter_and_enrich_portal_df(
 
 
 def run_task2_pipeline(
-    file1_path: str,
-    file2_path: str,
-    file3_path: str,
+    file1_path: Optional[str],
+    file2_path: Optional[str],
+    file3_path: Optional[str],
     log_fn: Callable[[str], None],
     progress_fn: Callable[[float], None],
     base_source_path: Optional[str] = None,
 ) -> Task2Result:
-    p1 = Path(file1_path).resolve()
-    p2 = Path(file2_path).resolve()
-    p3 = Path(file3_path).resolve()
+    selected_paths = [
+        Path(p).resolve()
+        for p in (file1_path, file2_path, file3_path)
+        if p and p.strip()
+    ]
+    if not selected_paths:
+        raise ExcelProcessingError("Please select at least one Portal Output file to process.")
 
-    if len({p1, p2, p3}) < 3:
+    if len(set(selected_paths)) < len(selected_paths):
         raise ExcelProcessingError(
-            "Please select three distinct Excel files for File 1, File 2, and File 3."
+            "Duplicate file paths detected. Each slot must reference a distinct Excel file."
         )
 
     if base_source_path and Path(base_source_path).is_file():
         anchor_dir = Path(base_source_path).resolve().parent
     else:
-        anchor_dir = p2.parent
+        anchor_dir = selected_paths[0].parent
 
     portals_root, _, output_dir = ensure_portals_structure(anchor_dir)
     log_fn(f"Target Portal Output folder: {output_dir}")
 
-    log_fn(f"Validating File 1 (read-only): {p1.name}")
-    progress_fn(0.10)
-    sheet1_name, df1 = read_first_sheet_as_strings(str(p1))
-    log_fn(
-        f"  - File 1 verified ('{sheet1_name}', {len(df1):,} rows). Original file untouched."
-    )
-    progress_fn(0.25)
+    total_steps = len(selected_paths)
+    completed_steps = 0
 
-    log_fn(f"Processing File 2: {p2.name}")
-    sheet2_name, df2 = read_first_sheet_as_strings(str(p2))
-    _validate_columns(df2, FILE2_REQUIRED_COLUMNS, f"File 2 ('{p2.name}')")
-    out2_path = _resolve_safe_output_path(output_dir, p2)
+    coo_stats: Optional[CooTariffStats] = None
+    stats2: Optional[FilterStats] = None
+    stats3: Optional[FilterStats] = None
 
-    processed_df2, stats2 = _filter_and_enrich_portal_df(
-        df=df2,
-        country_col="CountryName",
-        facility_col="Facility Type",
-        part_col="ZPart",
-        company_col="ZCompany",
-        file_label="File 2 — Portal Sources Export By Part Man",
-        source_name=p2.name,
-        output_path=str(out2_path),
-    )
-    progress_fn(0.50)
-    write_formatted_excel(processed_df2, str(out2_path), sheet_name=sheet2_name)
-    _log_filter_summary(stats2, "CountryName", "Facility Type", log_fn)
-    progress_fn(0.65)
+    if file1_path and file1_path.strip():
+        p1 = Path(file1_path).resolve()
+        log_fn(f"Processing File 1 -> CoO Tariff (Partlocations): {p1.name}")
+        sheet1_name, df1 = read_first_sheet_as_strings(str(p1))
+        _validate_columns(df1, FILE1_REQUIRED_COLUMNS, f"File 1 ('{p1.name}')")
+        tariff_out_path = output_dir / "CoO Tariff.xlsx"
+        if tariff_out_path.resolve() == p1.resolve():
+            tariff_out_path = output_dir / "CoO Tariff_Processed.xlsx"
 
-    log_fn(f"Processing File 3: {p3.name}")
-    sheet3_name, df3 = read_first_sheet_as_strings(str(p3))
-    _validate_columns(df3, FILE3_REQUIRED_COLUMNS, f"File 3 ('{p3.name}')")
-    out3_path = _resolve_safe_output_path(output_dir, p3)
+        tariff_df, coo_stats = generate_coo_tariff_df(
+            df=df1,
+            source_name=p1.name,
+            output_path=str(tariff_out_path),
+        )
+        write_formatted_excel(tariff_df, str(tariff_out_path), sheet_name="Partlocations")
+        log_fn(f"  Summary for CoO Tariff ({p1.name}):")
+        log_fn(f"    • Initial rows ({sheet1_name}):        {coo_stats.initial_rows:,}")
+        log_fn(f"    • After status/facility filter:         {coo_stats.after_filter_rows:,}")
+        log_fn(f"    • After TrustLevel priority ranking:    {coo_stats.after_trust_rank_rows:,}")
+        log_fn(f"    • Final unique Part/Company rows:       {coo_stats.final_unique_parts:,}")
+        log_fn(f"    • CoO-US populated / CoO-EU populated:  {coo_stats.coo_us_populated:,} / {coo_stats.coo_eu_populated:,}")
+        log_fn(f"    • Saved to: {coo_stats.output_path}")
+        completed_steps += 1
+        progress_fn(completed_steps / total_steps)
 
-    processed_df3, stats3 = _filter_and_enrich_portal_df(
-        df=df3,
-        country_col="countryname",
-        facility_col="FacilityType",
-        part_col="partnumber",
-        company_col="companyname",
-        file_label="File 3 — Parts Portal Export By Part And Man",
-        source_name=p3.name,
-        output_path=str(out3_path),
-    )
-    progress_fn(0.85)
-    write_formatted_excel(processed_df3, str(out3_path), sheet_name=sheet3_name)
-    _log_filter_summary(stats3, "countryname", "FacilityType", log_fn)
-    progress_fn(1.0)
+    if file2_path and file2_path.strip():
+        p2 = Path(file2_path).resolve()
+        log_fn(f"Processing File 2 -> Portal Sources Filter: {p2.name}")
+        sheet2_name, df2 = read_first_sheet_as_strings(str(p2))
+        _validate_columns(df2, FILE2_REQUIRED_COLUMNS, f"File 2 ('{p2.name}')")
+        out2_path = _resolve_safe_output_path(output_dir, p2)
+
+        processed_df2, stats2 = _filter_and_enrich_portal_df(
+            df=df2,
+            country_col="CountryName",
+            facility_col="Facility Type",
+            part_col="ZPart",
+            company_col="ZCompany",
+            file_label="File 2 — Portal Sources Export By Part Man",
+            source_name=p2.name,
+            output_path=str(out2_path),
+        )
+        write_formatted_excel(processed_df2, str(out2_path), sheet_name=sheet2_name)
+        _log_filter_summary(stats2, "CountryName", "Facility Type", log_fn)
+        completed_steps += 1
+        progress_fn(completed_steps / total_steps)
+
+    if file3_path and file3_path.strip():
+        p3 = Path(file3_path).resolve()
+        log_fn(f"Processing File 3 -> Parts Portal Filter: {p3.name}")
+        sheet3_name, df3 = read_first_sheet_as_strings(str(p3))
+        _validate_columns(df3, FILE3_REQUIRED_COLUMNS, f"File 3 ('{p3.name}')")
+        out3_path = _resolve_safe_output_path(output_dir, p3)
+
+        processed_df3, stats3 = _filter_and_enrich_portal_df(
+            df=df3,
+            country_col="countryname",
+            facility_col="FacilityType",
+            part_col="partnumber",
+            company_col="companyname",
+            file_label="File 3 — Parts Portal Export By Part And Man",
+            source_name=p3.name,
+            output_path=str(out3_path),
+        )
+        write_formatted_excel(processed_df3, str(out3_path), sheet_name=sheet3_name)
+        _log_filter_summary(stats3, "countryname", "FacilityType", log_fn)
+        completed_steps += 1
+        progress_fn(completed_steps / total_steps)
 
     return Task2Result(
-        file1_name=p1.name,
-        file1_rows=len(df1),
+        coo_tariff_stats=coo_stats,
         file2_stats=stats2,
         file3_stats=stats3,
         portals_root_dir=str(portals_root),
