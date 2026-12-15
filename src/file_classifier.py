@@ -121,7 +121,7 @@ def classify_excel_file(file_path: str) -> FileClassification:
         (s, cols) for s, cols in sheets_headers.items() if len(cols) > 0
     ]
     if non_empty_sheets and all(
-        {"PartNumber", "CompanyName"}.issubset(set(cols)) and len(cols) <= 10
+        {"PartNumber", "CompanyName"}.issubset(set(cols))
         for _, cols in non_empty_sheets
     ):
         slug = re.sub(r"[^a-z0-9]", "", path.stem.lower())
